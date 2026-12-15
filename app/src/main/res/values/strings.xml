@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">PresenterCast</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_decks">Decks</string>
+    <string name="nav_settings">Settings</string>
 </resources>
