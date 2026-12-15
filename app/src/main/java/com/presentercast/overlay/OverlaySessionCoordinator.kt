@@ -42,6 +42,8 @@ class OverlaySessionCoordinator(
 
     private val lock = Any()
     private val activeAutoPauseHolds = mutableSetOf<AutoPauseSurface>()
+    private var unackedPauseCount = 0
+    private var stalePauseIgnoreCount = 0
 
     private val _state = MutableStateFlow(OverlayUiState())
     val state: StateFlow<OverlayUiState> = _state.asStateFlow()
@@ -51,6 +53,8 @@ class OverlaySessionCoordinator(
             val current = _state.value
             if (current.overlayActive) return
             activeAutoPauseHolds.clear()
+            unackedPauseCount = 0
+            stalePauseIgnoreCount = 0
             _state.value = current.copy(
                 overlayActive = true,
                 quickBarOpen = false,
@@ -71,6 +75,8 @@ class OverlaySessionCoordinator(
                 RecordingState.COUNTDOWN,
                 RecordingState.RECORDING -> {
                     activeAutoPauseHolds.clear()
+                    unackedPauseCount = 0
+                    stalePauseIgnoreCount = 0
                     _state.value = current.copy(
                         recordingState = recordingState,
                         manualPaused = false,
@@ -79,18 +85,36 @@ class OverlaySessionCoordinator(
                 }
 
                 RecordingState.PAUSED -> {
-                    if (current.autoPausedByUi) {
-                        _state.value = current.copy(
-                            recordingState = RecordingState.PAUSED,
-                            manualPaused = false
-                        )
-                    } else {
-                        activeAutoPauseHolds.clear()
-                        _state.value = current.copy(
-                            recordingState = RecordingState.PAUSED,
-                            manualPaused = true,
-                            autoPausedByUi = false
-                        )
+                    when {
+                        current.autoPausedByUi -> {
+                            if (unackedPauseCount > 0) unackedPauseCount--
+                            _state.value = current.copy(
+                                recordingState = RecordingState.PAUSED,
+                                manualPaused = false
+                            )
+                        }
+
+                        current.manualPaused -> {
+                            if (unackedPauseCount > 0) unackedPauseCount--
+                            _state.value = current.copy(
+                                recordingState = RecordingState.PAUSED
+                            )
+                        }
+
+                        stalePauseIgnoreCount > 0 -> {
+                            // Ignore stale PAUSED from an earlier pauseIntent already superseded by an
+                            // in-flight resumeIntent so recording does not get latched into manualPaused.
+                            stalePauseIgnoreCount--
+                        }
+
+                        else -> {
+                            activeAutoPauseHolds.clear()
+                            _state.value = current.copy(
+                                recordingState = RecordingState.PAUSED,
+                                manualPaused = true,
+                                autoPausedByUi = false
+                            )
+                        }
                     }
                 }
             }
@@ -177,6 +201,7 @@ class OverlaySessionCoordinator(
             when {
                 current.recordingState == RecordingState.RECORDING -> {
                     activeAutoPauseHolds.clear()
+                    unackedPauseCount++
                     _state.value = current.copy(
                         recordingState = RecordingState.PAUSED,
                         manualPaused = true,
@@ -209,6 +234,8 @@ class OverlaySessionCoordinator(
             val current = _state.value
             if (current.recordingState == RecordingState.PAUSED) {
                 activeAutoPauseHolds.clear()
+                stalePauseIgnoreCount += unackedPauseCount
+                unackedPauseCount = 0
                 _state.value = current.copy(
                     recordingState = RecordingState.RECORDING,
                     manualPaused = false,
@@ -227,6 +254,8 @@ class OverlaySessionCoordinator(
     fun onRecordingStopped() {
         synchronized(lock) {
             activeAutoPauseHolds.clear()
+            unackedPauseCount = 0
+            stalePauseIgnoreCount = 0
             _state.value = _state.value.copy(
                 recordingState = RecordingState.IDLE,
                 manualPaused = false,
@@ -240,6 +269,8 @@ class OverlaySessionCoordinator(
             val current = _state.value
             val detach = current.annotateMode || current.canvasWindowAttached
             activeAutoPauseHolds.clear()
+            unackedPauseCount = 0
+            stalePauseIgnoreCount = 0
             _state.value = current.copy(
                 overlayActive = false,
                 quickBarOpen = false,
@@ -273,6 +304,7 @@ class OverlaySessionCoordinator(
                     activeAutoPauseHolds.add(surface)
                     if (!current.autoPausedByUi && current.recordingState == RecordingState.RECORDING) {
                         triggerPause = true
+                        unackedPauseCount++
                     }
                     next = next.copy(
                         recordingState = RecordingState.PAUSED,
@@ -303,6 +335,8 @@ class OverlaySessionCoordinator(
                 current.recordingState == RecordingState.PAUSED
 
             if (triggerResume) {
+                stalePauseIgnoreCount += unackedPauseCount
+                unackedPauseCount = 0
                 next = next.copy(
                     recordingState = RecordingState.RECORDING,
                     autoPausedByUi = false

@@ -114,7 +114,8 @@ class PresenterOverlayService : Service() {
                 }
             },
             onResumeRecording = {
-                if (RecordingService.state.value == RecordingState.PAUSED) {
+                val recState = RecordingService.state.value
+                if (recState == RecordingState.PAUSED || recState == RecordingState.RECORDING) {
                     runCatching { startService(RecordingService.resumeIntent(this)) }
                 }
             },
@@ -576,6 +577,7 @@ class PresenterOverlayService : Service() {
             existing.cancelQuickExit()
             existingParams.flags = existingParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
             runCatching { windowManager.updateViewLayout(existing, existingParams) }
+            raiseEdgePillToTop()
             return
         }
 
@@ -626,6 +628,23 @@ class PresenterOverlayService : Service() {
         if (added) {
             annotationOverlayView = canvasView
             annotationParams = params
+            raiseEdgePillToTop()
+        }
+    }
+
+    private fun raiseEdgePillToTop() {
+        val pill = edgePillView ?: return
+        val params = edgePillParams ?: return
+        if (!pill.isAttachedToWindow) return
+        try {
+            windowManager.removeViewImmediate(pill)
+        } catch (_: Throwable) {
+            runCatching { windowManager.removeView(pill) }
+        }
+        val reAdded = runCatching { windowManager.addView(pill, params) }.isSuccess
+        if (!reAdded) {
+            edgePillView = null
+            edgePillParams = null
         }
     }
 

@@ -275,4 +275,52 @@ class OverlaySessionCoordinatorTest {
         assertEquals(RecordingState.IDLE, h.coordinator.state.value.recordingState)
         assertTrue(h.coordinator.state.value.overlayActive)
     }
+
+    @Test
+    fun stalePausedAfterMenuCloseWhileResumeInFlightDoesNotLatchManualPause() {
+        val h = Harness()
+        val settings = AppSettings(autoPauseOnMenu = true)
+        h.coordinator.startOverlay()
+        h.coordinator.syncRecordingState(RecordingState.RECORDING)
+
+        // Open and immediately close menu before RecordingService echoes PAUSED.
+        h.coordinator.openQuickBar(settings)
+        assertEquals(1, h.pauseCalls)
+        h.coordinator.closeQuickBar()
+        assertEquals(1, h.resumeCalls)
+        assertEquals(RecordingState.RECORDING, h.coordinator.state.value.recordingState)
+
+        // Stale PAUSED from the queued pauseIntent arrives after closeQuickBar().
+        h.coordinator.syncRecordingState(RecordingState.PAUSED)
+        assertFalse(h.coordinator.state.value.manualPaused)
+        assertFalse(h.coordinator.state.value.autoPausedByUi)
+        assertEquals(RecordingState.RECORDING, h.coordinator.state.value.recordingState)
+
+        // Queued resumeIntent completes and emits RECORDING.
+        h.coordinator.syncRecordingState(RecordingState.RECORDING)
+        assertFalse(h.coordinator.state.value.manualPaused)
+        assertEquals(RecordingState.RECORDING, h.coordinator.state.value.recordingState)
+
+        // Subsequent external PAUSED (e.g., notification Pause) still latches manualPaused properly.
+        h.coordinator.syncRecordingState(RecordingState.PAUSED)
+        assertTrue(h.coordinator.state.value.manualPaused)
+        assertEquals(RecordingState.PAUSED, h.coordinator.state.value.recordingState)
+    }
+
+    @Test
+    fun stalePausedAfterManualResumeWhileInFlightDoesNotRelatchManualPause() {
+        val h = Harness()
+        h.coordinator.startOverlay()
+        h.coordinator.syncRecordingState(RecordingState.RECORDING)
+
+        h.coordinator.onManualPause()
+        assertEquals(1, h.pauseCalls)
+        h.coordinator.onManualResume()
+        assertEquals(1, h.resumeCalls)
+
+        // Stale PAUSED arrives from earlier pauseIntent while manual resume is in flight.
+        h.coordinator.syncRecordingState(RecordingState.PAUSED)
+        assertFalse(h.coordinator.state.value.manualPaused)
+        assertEquals(RecordingState.RECORDING, h.coordinator.state.value.recordingState)
+    }
 }
