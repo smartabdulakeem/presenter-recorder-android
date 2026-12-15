@@ -39,6 +39,7 @@ import com.presentercast.settings.AppSettings
 import com.presentercast.settings.CameraResolution
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -338,8 +339,10 @@ class CameraOverlayController(
         cpuFactory = { MediaPipeMaskSegmenter(appContext, MediaPipeMaskSegmenter.DEFAULT_MODEL_ASSET_PATH, useGpu = false) }
     )
 
-    private var sessionGeneration: Long = 0L
+    private val sessionGeneration = AtomicLong(0L)
+    @Volatile
     private var currentState: CameraBubbleState = CameraBubbleState.fromSettings(AppSettings())
+    @Volatile
     private var overlayView: CameraBubbleOverlayView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var rememberedX: Int? = null
@@ -390,7 +393,7 @@ class CameraOverlayController(
                 merged.resolution != previous.resolution ||
                 merged.fpsCap != previous.fpsCap
             if (needsRebind) {
-                bindCameraIfReady(sessionGeneration)
+                bindCameraIfReady(sessionGeneration.get())
             }
         }
     }
@@ -425,7 +428,7 @@ class CameraOverlayController(
 
     fun disable() {
         _isEnabled.value = false
-        sessionGeneration++
+        sessionGeneration.incrementAndGet()
         pipeline.release()
         runOnMain {
             disableOnMain()
@@ -449,12 +452,12 @@ class CameraOverlayController(
                 currentState.resolution != prev.resolution ||
                 currentState.fpsCap != prev.fpsCap
             ) {
-                bindCameraIfReady(sessionGeneration)
+                bindCameraIfReady(sessionGeneration.get())
             }
             return
         }
 
-        val gen = ++sessionGeneration
+        val gen = sessionGeneration.incrementAndGet()
         currentState = nextState
         pipeline.setBackgroundMode(nextState.backgroundMode)
 
@@ -515,7 +518,7 @@ class CameraOverlayController(
         val providerFuture = ProcessCameraProvider.getInstance(appContext)
         providerFuture.addListener(
             {
-                if (gen != sessionGeneration || !_isEnabled.value) return@addListener
+                if (gen != sessionGeneration.get() || !_isEnabled.value) return@addListener
                 val provider = try {
                     providerFuture.get()
                 } catch (_: Throwable) {
@@ -563,7 +566,7 @@ class CameraOverlayController(
 
     @OptIn(ExperimentalCamera2Interop::class)
     private fun bindCameraIfReady(expectedGeneration: Long) {
-        if (expectedGeneration != sessionGeneration || !_isEnabled.value) return
+        if (expectedGeneration != sessionGeneration.get() || !_isEnabled.value) return
         val provider = cameraProvider ?: return
         val owner = lifecycleOwner ?: return
         val executor = analysisExecutor ?: return
@@ -679,7 +682,7 @@ class CameraOverlayController(
 
     private fun analyzeFrame(imageProxy: ImageProxy, expectedGeneration: Long) {
         try {
-            if (expectedGeneration != sessionGeneration || !_isEnabled.value) return
+            if (expectedGeneration != sessionGeneration.get() || !_isEnabled.value) return
             val view = overlayView ?: return
             val plane = imageProxy.planes.firstOrNull() ?: return
             val srcW = imageProxy.width
@@ -718,7 +721,7 @@ class CameraOverlayController(
                 outArgb = compositedArgbBuffer
             )
 
-            if (expectedGeneration == sessionGeneration && _isEnabled.value) {
+            if (expectedGeneration == sessionGeneration.get() && _isEnabled.value) {
                 view.updateFramePixels(compositedArgbBuffer, outW, outH)
             }
         } finally {

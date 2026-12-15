@@ -116,6 +116,7 @@ class SegmentationPipeline(
 
     fun release() {
         synchronized(lock) {
+            currentMode = BackgroundMode.ORIGINAL
             closeSegmenterLocked()
             hasPreviousMask = false
         }

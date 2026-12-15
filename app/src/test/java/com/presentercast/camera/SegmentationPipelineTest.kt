@@ -369,4 +369,48 @@ class SegmentationPipelineTest {
         assertEquals(1f, state.zoomRatio, 0.001f)
         assertEquals(0, state.exposureCompensation)
     }
+
+    @Test
+    fun processFrameAfterReleaseNeverReloadsSegmenterUntilModeReenabled() {
+        var gpuInvocations = 0
+        var cpuInvocations = 0
+        lateinit var firstSegmenter: FakeMaskSegmenter
+
+        val pipeline = SegmentationPipeline(
+            gpuFactory = {
+                gpuInvocations++
+                firstSegmenter = FakeMaskSegmenter { _, w, h -> FloatArray(w * h) { 0f } }
+                firstSegmenter
+            },
+            cpuFactory = {
+                cpuInvocations++
+                FakeMaskSegmenter { _, w, h -> FloatArray(w * h) { 0f } }
+            }
+        )
+
+        pipeline.setBackgroundMode(BackgroundMode.CUTOUT)
+        val input = intArrayOf(0xFF112233.toInt(), 0xFF445566.toInt())
+        val out = IntArray(2)
+
+        pipeline.processFrame(input, width = 2, height = 1, solidBgColor = 0xFF000000.toInt(), outArgb = out)
+        assertTrue(pipeline.isModelLoaded)
+        assertEquals(1, gpuInvocations)
+
+        // Release shuts down the segmenter and resets mode to ORIGINAL so late frames cannot leak a reload.
+        pipeline.release()
+        assertFalse(pipeline.isModelLoaded)
+        assertEquals(1, firstSegmenter.closeCalls)
+
+        pipeline.processFrame(input, width = 2, height = 1, solidBgColor = 0xFF000000.toInt(), outArgb = out)
+        assertFalse(pipeline.isModelLoaded)
+        assertEquals(1, gpuInvocations)
+        assertEquals(0, cpuInvocations)
+        assertArrayEquals(input, out)
+
+        // Explicitly re-enabling CUTOUT lazily loads a new segmenter again.
+        pipeline.setBackgroundMode(BackgroundMode.CUTOUT)
+        pipeline.processFrame(input, width = 2, height = 1, solidBgColor = 0xFF000000.toInt(), outArgb = out)
+        assertTrue(pipeline.isModelLoaded)
+        assertEquals(2, gpuInvocations)
+    }
 }
