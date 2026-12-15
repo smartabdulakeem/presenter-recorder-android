@@ -57,6 +57,9 @@ class ScreenRecorderEngine(
     @Volatile
     private var lastResumeClockUs = Long.MIN_VALUE
 
+    @Volatile
+    private var onErrorTeardown: (() -> Unit)? = null
+
     private val videoClock = PauseOffsetClock()
 
     private var mediaProjection: MediaProjection? = null
@@ -98,6 +101,7 @@ class ScreenRecorderEngine(
             paused = false
             lastPauseClockUs = Long.MAX_VALUE
             lastResumeClockUs = Long.MIN_VALUE
+            onErrorTeardown = onProjectionStopped
 
             val expectAudio = audioMode != AudioMode.MUTE
             resetMuxerStateLocked(expectAudio = expectAudio)
@@ -299,6 +303,7 @@ class ScreenRecorderEngine(
             videoThread = null
             audioActive = false
             muxer = null
+            onErrorTeardown = null
             isStarted = false
             isStopping = false
         }
@@ -323,12 +328,17 @@ class ScreenRecorderEngine(
                 outputIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     val format = runCatching { codec.outputFormat }.getOrNull()
                     if (format != null) {
+                        var startFailed = false
                         synchronized(muxerLock) {
                             if (!muxerReleased && videoFormat == null) {
                                 videoFormat = format
                                 videoFormatArrivedMs = SystemClock.elapsedRealtime()
-                                tryStartMuxerLocked()
+                                startFailed = !tryStartMuxerLocked()
                             }
+                        }
+                        if (startFailed) {
+                            notifyErrorTeardown()
+                            break
                         }
                     }
                 }
@@ -402,10 +412,14 @@ class ScreenRecorderEngine(
     }
 
     private fun handleAudioFormatChanged(format: MediaFormat) {
+        var startFailed = false
         synchronized(muxerLock) {
             if (muxerReleased || audioTrackDisabled || audioFormat != null) return
             audioFormat = format
-            tryStartMuxerLocked()
+            startFailed = !tryStartMuxerLocked()
+        }
+        if (startFailed) {
+            notifyErrorTeardown()
         }
     }
 
@@ -444,29 +458,45 @@ class ScreenRecorderEngine(
     }
 
     private fun checkAudioTimeout() {
+        var startFailed = false
         synchronized(muxerLock) {
             if (muxerReleased || muxerStarted || audioTrackDisabled || videoFormat == null) return
             if (SystemClock.elapsedRealtime() - videoFormatArrivedMs >= AUDIO_FORMAT_WAIT_TIMEOUT_MS) {
                 audioTrackDisabled = true
-                tryStartMuxerLocked()
+                startFailed = !tryStartMuxerLocked()
             }
+        }
+        if (startFailed) {
+            notifyErrorTeardown()
         }
     }
 
-    private fun tryStartMuxerLocked() {
-        if (muxerStarted || muxerReleased) return
-        val vFormat = videoFormat ?: return
-        if (!audioTrackDisabled && audioFormat == null) return
+    private fun tryStartMuxerLocked(): Boolean {
+        if (muxerStarted || muxerReleased) return true
+        val vFormat = videoFormat ?: return true
+        if (!audioTrackDisabled && audioFormat == null) return true
 
-        val activeMuxer = muxer ?: return
-        videoTrackIndex = activeMuxer.addTrack(vFormat)
-        audioTrackIndex = if (!audioTrackDisabled && audioFormat != null) {
-            activeMuxer.addTrack(audioFormat!!)
-        } else {
-            -1
+        val activeMuxer = muxer ?: return true
+        try {
+            videoTrackIndex = activeMuxer.addTrack(vFormat)
+            audioTrackIndex = if (!audioTrackDisabled && audioFormat != null) {
+                activeMuxer.addTrack(audioFormat!!)
+            } else {
+                -1
+            }
+            activeMuxer.start()
+            muxerStarted = true
+        } catch (_: Throwable) {
+            muxerStarted = false
+            muxerReleased = true
+            videoTrackIndex = -1
+            audioTrackIndex = -1
+            pendingPackets.clear()
+            videoDrainAbort.set(true)
+            runCatching { activeMuxer.release() }
+            muxer = null
+            return false
         }
-        activeMuxer.start()
-        muxerStarted = true
 
         while (pendingPackets.isNotEmpty()) {
             val packet = pendingPackets.removeFirst()
@@ -479,6 +509,16 @@ class ScreenRecorderEngine(
             runCatching {
                 activeMuxer.writeSampleData(trackIdx, buf, info)
                 if (packet.isVideo) writtenVideoSamples++
+            }
+        }
+        return true
+    }
+
+    private fun notifyErrorTeardown() {
+        if (stoppedByEngine.compareAndSet(false, true)) {
+            val callback = onErrorTeardown
+            if (callback != null) {
+                Handler(Looper.getMainLooper()).post { callback() }
             }
         }
     }
@@ -532,6 +572,7 @@ class ScreenRecorderEngine(
         runCatching { projection?.stop() }
         mediaProjection = null
         projectionCallback = null
+        onErrorTeardown = null
         releaseVideoCodec(videoCodec)
         videoCodec = null
         runCatching { inputSurface?.release() }

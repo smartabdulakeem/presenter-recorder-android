@@ -1,5 +1,6 @@
 package com.presentercast.overlay
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,7 +8,9 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Handler
@@ -17,9 +20,12 @@ import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.presentercast.annotation.AnnotationTool
 import com.presentercast.annotation.RecognizedShape
 import com.presentercast.audio.AudioCaptureCoordinator
@@ -85,6 +91,9 @@ class PresenterOverlayService : Service() {
     private var latestDecks: List<CalloutDeck> = emptyList()
     private var selectedDeckId: String? = null
     private var previousRecordingState: RecordingState = RecordingState.IDLE
+    private var lastAppliedPinDefault: Boolean? = null
+    private var foregroundCameraActive: Boolean = false
+    private var sessionClosedForShutdown: Boolean = false
 
     // Window 1: Persistent Edge Pill + Quick Bar / Deck Drawer
     private var edgePillView: EdgePillView? = null
@@ -131,7 +140,7 @@ class PresenterOverlayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureNotificationChannel()
-        startForegroundSpecialUse()
+        startForegroundForCurrentState()
 
         when (intent?.action) {
             ACTION_STOP -> {
@@ -198,10 +207,21 @@ class PresenterOverlayService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        reclampEdgePillForCurrentState()
+        edgePillView?.post { reclampEdgePillForCurrentState() }
+        if (cameraOverlayController.isEnabled.value) {
+            cameraOverlayController.onDisplayConfigurationChanged()
+        }
+    }
+
     override fun onDestroy() {
+        closeOverlaySessionIfNeeded()
         cancelPendingPop()
         detachAllWindows()
         runCatching { cameraOverlayController.disable() }
+        foregroundCameraActive = false
         if (installedFallbackAudioProvider) {
             RecordingService.audioCoordinatorProvider = null
             installedFallbackAudioProvider = false
@@ -220,6 +240,7 @@ class PresenterOverlayService : Service() {
     }
 
     private fun ensureStarted() {
+        sessionClosedForShutdown = false
         if (!_isRunning.value) {
             _isRunning.value = true
             sessionCoordinator.startOverlay()
@@ -236,7 +257,13 @@ class PresenterOverlayService : Service() {
                 val sideChanged = clamped.edgePillSide != latestSettings.edgePillSide
                 latestSettings = clamped
 
+                if (lastAppliedPinDefault != clamped.pinModeEnabled) {
+                    lastAppliedPinDefault = clamped.pinModeEnabled
+                    sessionCoordinator.setPinnedMode(clamped.pinModeEnabled)
+                }
+
                 annotationOverlayView?.updateSettings(clamped)
+                annotationOverlayView?.setPinnedMode(sessionCoordinator.state.value.pinnedMode)
                 if (cameraOverlayController.isEnabled.value) {
                     cameraOverlayController.updateSettings(clamped)
                 }
@@ -278,9 +305,12 @@ class PresenterOverlayService : Service() {
             combine(
                 sessionCoordinator.state,
                 cameraOverlayController.isEnabled
-            ) { uiState, _ ->
-                uiState
-            }.collect { uiState ->
+            ) { uiState, cameraEnabled ->
+                uiState to cameraEnabled
+            }.collect { (uiState, cameraEnabled) ->
+                if (!cameraEnabled && foregroundCameraActive && _isRunning.value) {
+                    tryStartForeground(includeCamera = false)
+                }
                 if (uiState.annotateMode && uiState.canvasWindowAttached) {
                     attachOrShowCanvasWindow()
                 }
@@ -343,6 +373,21 @@ class PresenterOverlayService : Service() {
                 if (!state.liveWriterOpen) {
                     if (state.deckDrawerOpen) sessionCoordinator.closeDeckDrawer()
                     if (state.quickBarOpen) sessionCoordinator.closeQuickBar()
+                }
+            }
+
+            onPanelSizeChanged = {
+                if (sessionCoordinator.state.value.quickBarOpen ||
+                    sessionCoordinator.state.value.deckDrawerOpen
+                ) {
+                    alignExpandedPanelOnScreen()
+                    edgePillView?.post {
+                        if (sessionCoordinator.state.value.quickBarOpen ||
+                            sessionCoordinator.state.value.deckDrawerOpen
+                        ) {
+                            alignExpandedPanelOnScreen()
+                        }
+                    }
                 }
             }
 
@@ -423,12 +468,9 @@ class PresenterOverlayService : Service() {
 
             onCameraToggleClicked = {
                 if (cameraOverlayController.isEnabled.value) {
-                    cameraOverlayController.disable()
+                    disableCameraOverlay()
                 } else {
-                    cameraOverlayController.enable(
-                        settings = latestSettings,
-                        voiceLevel = dependencies.audioCaptureCoordinator.micVoiceLevel
-                    )
+                    enableCameraOverlay()
                 }
                 pushEdgePillUiState()
             }
@@ -532,20 +574,67 @@ class PresenterOverlayService : Service() {
         runCatching { windowManager.updateViewLayout(view, params) }
     }
 
+    private fun reclampEdgePillForCurrentState() {
+        val uiState = sessionCoordinator.state.value
+        if (uiState.quickBarOpen || uiState.deckDrawerOpen) {
+            alignExpandedPanelOnScreen()
+        } else {
+            snapEdgePillToSide(latestSettings.edgePillSide)
+        }
+    }
+
+    private fun measureEdgePillDimensions(
+        view: EdgePillView,
+        screenW: Int,
+        screenH: Int,
+        fallbackWidthDp: Int,
+        fallbackHeightDp: Int
+    ): Pair<Int, Int> {
+        val needsMeasure = view.isLayoutRequested || view.width == 0 || view.height == 0
+        if (needsMeasure) {
+            view.measure(
+                View.MeasureSpec.makeMeasureSpec(screenW, View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(screenH, View.MeasureSpec.AT_MOST)
+            )
+        }
+        val viewW = when {
+            needsMeasure && view.measuredWidth > 0 -> view.measuredWidth
+            view.width > 0 -> view.width
+            view.measuredWidth > 0 -> view.measuredWidth
+            else -> dpToPx(fallbackWidthDp)
+        }
+        val viewH = when {
+            needsMeasure && view.measuredHeight > 0 -> view.measuredHeight
+            view.height > 0 -> view.height
+            view.measuredHeight > 0 -> view.measuredHeight
+            else -> dpToPx(fallbackHeightDp)
+        }
+        return viewW to viewH
+    }
+
     private fun snapEdgePillToSide(side: EdgeSide) {
         val view = edgePillView ?: return
         val params = edgePillParams ?: return
         val (screenW, screenH) = resolveScreenSize()
-        val viewW = if (view.width > 0) view.width else dpToPx(40)
-        val viewH = if (view.height > 0) view.height else dpToPx(64)
-        val topPad = dpToPx(32)
-        val bottomPad = dpToPx(32)
-        val maxX = (screenW - viewW).coerceAtLeast(0)
-        val maxY = (screenH - viewH - bottomPad).coerceAtLeast(topPad)
-
-        params.x = if (side == EdgeSide.RIGHT) maxX else 0
-        val desiredY = rememberedCollapsedY ?: params.y
-        params.y = desiredY.coerceIn(topPad, maxY)
+        val (viewW, viewH) = measureEdgePillDimensions(
+            view = view,
+            screenW = screenW,
+            screenH = screenH,
+            fallbackWidthDp = 40,
+            fallbackHeightDp = 64
+        )
+        val clamped = OverlayWindowBounds.clampCollapsedPillPosition(
+            screenW = screenW,
+            screenH = screenH,
+            viewW = viewW,
+            viewH = viewH,
+            side = side,
+            desiredY = rememberedCollapsedY ?: params.y,
+            topPad = dpToPx(32),
+            bottomPad = dpToPx(32)
+        )
+        params.x = clamped.x
+        params.y = clamped.y
         rememberedCollapsedY = params.y
         runCatching { windowManager.updateViewLayout(view, params) }
     }
@@ -554,19 +643,26 @@ class PresenterOverlayService : Service() {
         val view = edgePillView ?: return
         val params = edgePillParams ?: return
         val (screenW, screenH) = resolveScreenSize()
-        val viewW = if (view.width > 0) view.width else dpToPx(308)
-        val viewH = if (view.height > 0) view.height else dpToPx(320)
-        val margin = dpToPx(12)
-        val topPad = dpToPx(36)
-        val bottomPad = dpToPx(24)
-
-        val maxX = (screenW - viewW - margin).coerceAtLeast(margin)
-        val targetX = if (latestSettings.edgePillSide == EdgeSide.RIGHT) maxX else margin
-        val maxY = (screenH - viewH - bottomPad).coerceAtLeast(topPad)
-        val desiredY = rememberedCollapsedY ?: params.y
-
-        params.x = targetX.coerceIn(0, (screenW - viewW).coerceAtLeast(0))
-        params.y = desiredY.coerceIn(topPad, maxY)
+        val (viewW, viewH) = measureEdgePillDimensions(
+            view = view,
+            screenW = screenW,
+            screenH = screenH,
+            fallbackWidthDp = 308,
+            fallbackHeightDp = 320
+        )
+        val clamped = OverlayWindowBounds.clampExpandedPanelPosition(
+            screenW = screenW,
+            screenH = screenH,
+            viewW = viewW,
+            viewH = viewH,
+            side = latestSettings.edgePillSide,
+            desiredY = rememberedCollapsedY ?: params.y,
+            margin = dpToPx(12),
+            topPad = dpToPx(36),
+            bottomPad = dpToPx(24)
+        )
+        params.x = clamped.x
+        params.y = clamped.y
         runCatching { windowManager.updateViewLayout(view, params) }
     }
 
@@ -575,6 +671,7 @@ class PresenterOverlayService : Service() {
         val existingParams = annotationParams
         if (existing != null && existingParams != null) {
             existing.cancelQuickExit()
+            existingParams.alpha = 1.0f
             existingParams.flags = existingParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
             runCatching { windowManager.updateViewLayout(existing, existingParams) }
             raiseEdgePillToTop()
@@ -652,8 +749,10 @@ class PresenterOverlayService : Service() {
         val view = annotationOverlayView ?: return
         val params = annotationParams
         if (params != null) {
-            // Immediately stop intercepting touches so Android 12+ underlying apps respond right away.
+            // Immediately stop intercepting touches and keep window alpha <= 0.8f so Android 12+
+            // allows touches through to underlying apps throughout the 200ms fade.
             params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            params.alpha = 0.75f
             runCatching { windowManager.updateViewLayout(view, params) }
         }
         view.beginQuickExitFade {
@@ -814,18 +913,67 @@ class PresenterOverlayService : Service() {
         }
     }
 
-    private fun shutdownOverlayAndStopSelf() {
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun enableCameraOverlay() {
+        if (!hasCameraPermission()) {
+            Toast.makeText(
+                this,
+                "Grant Camera permission in PresenterCast Home first",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (!tryStartForeground(includeCamera = true)) {
+                Toast.makeText(
+                    this,
+                    "Grant Camera permission in PresenterCast Home first",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return
+            }
+        } else {
+            foregroundCameraActive = true
+        }
+        cameraOverlayController.enable(
+            settings = latestSettings,
+            voiceLevel = dependencies.audioCaptureCoordinator.micVoiceLevel
+        )
+    }
+
+    private fun disableCameraOverlay() {
+        cameraOverlayController.disable()
+        if (foregroundCameraActive && _isRunning.value) {
+            tryStartForeground(includeCamera = false)
+        } else {
+            foregroundCameraActive = false
+        }
+    }
+
+    private fun closeOverlaySessionIfNeeded() {
+        if (sessionClosedForShutdown) return
+        sessionClosedForShutdown = true
         val currentState = sessionCoordinator.state.value
+        val recState = RecordingService.state.value
         if (currentState.autoPausedByUi &&
             !currentState.manualPaused &&
-            RecordingService.state.value == RecordingState.PAUSED
+            currentState.recordingState != RecordingState.PAUSED &&
+            (recState == RecordingState.PAUSED || recState == RecordingState.RECORDING)
         ) {
             runCatching { startService(RecordingService.resumeIntent(this)) }
         }
         sessionCoordinator.onCloseOverlayRequested()
+    }
+
+    private fun shutdownOverlayAndStopSelf() {
+        closeOverlaySessionIfNeeded()
         cancelPendingPop()
         detachAllWindows()
         runCatching { cameraOverlayController.disable() }
+        foregroundCameraActive = false
         _isRunning.value = false
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -859,18 +1007,48 @@ class PresenterOverlayService : Service() {
         )
     }
 
-    private fun startForegroundSpecialUse() {
+    private fun startForegroundForCurrentState() {
+        val wantCamera = foregroundCameraActive && hasCameraPermission()
+        if (wantCamera) {
+            if (!tryStartForeground(includeCamera = true)) {
+                runCatching { cameraOverlayController.disable() }
+                tryStartForeground(includeCamera = false)
+            }
+        } else {
+            if (foregroundCameraActive && !hasCameraPermission()) {
+                runCatching { cameraOverlayController.disable() }
+            }
+            tryStartForeground(includeCamera = false)
+        }
+    }
+
+    private fun tryStartForeground(includeCamera: Boolean): Boolean {
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            if (includeCamera) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            }
         } else {
             0
         }
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID_OVERLAY,
-            buildOverlayNotification(sessionCoordinator.state.value),
-            fgsType
-        )
+        return try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID_OVERLAY,
+                buildOverlayNotification(sessionCoordinator.state.value),
+                fgsType
+            )
+            foregroundCameraActive = includeCamera
+            true
+        } catch (_: SecurityException) {
+            if (includeCamera) foregroundCameraActive = false
+            false
+        } catch (_: IllegalStateException) {
+            if (includeCamera) foregroundCameraActive = false
+            false
+        }
     }
 
     private fun ensureNotificationChannel() {

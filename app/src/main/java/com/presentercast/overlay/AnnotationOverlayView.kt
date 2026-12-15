@@ -192,7 +192,6 @@ class AnnotationOverlayView @JvmOverloads constructor(
     fun updateSettings(settings: AppSettings) {
         val clamped = settings.clamped()
         canvasView.updateSettings(clamped)
-        setPinnedMode(clamped.pinModeEnabled)
     }
 
     fun setActiveTool(tool: AnnotationTool) {

@@ -227,6 +227,8 @@ class MainActivity : ComponentActivity() {
 
                 fun stopOverlayPill() {
                     runCatching {
+                        context.startService(PresenterOverlayService.stopIntent(context))
+                    }.recoverCatching {
                         context.stopService(PresenterOverlayService.stopIntent(context))
                     }.onFailure {
                         showSnackbar("Failed to stop overlay service.")

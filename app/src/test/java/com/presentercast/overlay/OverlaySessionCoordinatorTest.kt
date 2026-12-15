@@ -3,6 +3,7 @@ package com.presentercast.overlay
 import com.presentercast.annotation.AnnotationTool
 import com.presentercast.recording.RecordingState
 import com.presentercast.settings.AppSettings
+import com.presentercast.settings.EdgeSide
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -322,5 +323,120 @@ class OverlaySessionCoordinatorTest {
         h.coordinator.syncRecordingState(RecordingState.PAUSED)
         assertFalse(h.coordinator.state.value.manualPaused)
         assertEquals(RecordingState.RECORDING, h.coordinator.state.value.recordingState)
+    }
+
+    @Test
+    fun closingOverlayWhileAutoPausedResumesRecordingAndManualPauseStaysPaused() {
+        val h = Harness()
+        val settings = AppSettings(autoPauseOnMenu = true)
+        h.coordinator.startOverlay()
+        h.coordinator.syncRecordingState(RecordingState.RECORDING)
+
+        // Closing overlay while auto-paused (e.g., via MainActivity Stop or Service.onDestroy) must resume.
+        h.coordinator.openQuickBar(settings)
+        assertTrue(h.coordinator.state.value.autoPausedByUi)
+        assertEquals(1, h.pauseCalls)
+        assertEquals(0, h.resumeCalls)
+
+        h.coordinator.onCloseOverlayRequested()
+        assertFalse(h.coordinator.state.value.overlayActive)
+        assertFalse(h.coordinator.state.value.autoPausedByUi)
+        assertEquals(RecordingState.RECORDING, h.coordinator.state.value.recordingState)
+        assertEquals(1, h.resumeCalls)
+
+        // Idempotent repeat call does not emit duplicate resume.
+        h.coordinator.onCloseOverlayRequested()
+        assertEquals(1, h.resumeCalls)
+
+        // Closing overlay while manually paused must NOT auto-resume.
+        h.coordinator.startOverlay()
+        h.coordinator.onManualPause()
+        h.coordinator.openQuickBar(settings)
+        h.coordinator.onCloseOverlayRequested()
+        assertEquals(1, h.resumeCalls)
+        assertTrue(h.coordinator.state.value.manualPaused)
+        assertEquals(RecordingState.PAUSED, h.coordinator.state.value.recordingState)
+    }
+
+    @Test
+    fun overlayWindowBoundsClampsAcrossRotationAndSubmenuExpansion() {
+        // Portrait (1080x2400) -> Landscape (2400x1080) preserves right edge and clamps Y.
+        val landscapeRightPill = OverlayWindowBounds.clampCollapsedPillPosition(
+            screenW = 2400,
+            screenH = 1080,
+            viewW = 120,
+            viewH = 192,
+            side = EdgeSide.RIGHT,
+            desiredY = 2000,
+            topPad = 96,
+            bottomPad = 96
+        )
+        assertEquals(2400 - 120, landscapeRightPill.x)
+        assertEquals(1080 - 192 - 96, landscapeRightPill.y)
+
+        // Left edge stays at x=0 and clamps Y above minimum topPad.
+        val portraitLeftPill = OverlayWindowBounds.clampCollapsedPillPosition(
+            screenW = 1080,
+            screenH = 2400,
+            viewW = 120,
+            viewH = 192,
+            side = EdgeSide.LEFT,
+            desiredY = 12,
+            topPad = 96,
+            bottomPad = 96
+        )
+        assertEquals(0, portraitLeftPill.x)
+        assertEquals(96, portraitLeftPill.y)
+
+        // Quick Bar near bottom re-clamps Y upward when Tools / Camera submenu expands.
+        val collapsedSubmenuPanel = OverlayWindowBounds.clampExpandedPanelPosition(
+            screenW = 1080,
+            screenH = 2400,
+            viewW = 924,
+            viewH = 700,
+            side = EdgeSide.RIGHT,
+            desiredY = 1500,
+            margin = 36,
+            topPad = 108,
+            bottomPad = 72
+        )
+        assertEquals(1500, collapsedSubmenuPanel.y)
+
+        val expandedSubmenuPanel = OverlayWindowBounds.clampExpandedPanelPosition(
+            screenW = 1080,
+            screenH = 2400,
+            viewW = 924,
+            viewH = 1300,
+            side = EdgeSide.RIGHT,
+            desiredY = 1500,
+            margin = 36,
+            topPad = 108,
+            bottomPad = 72
+        )
+        assertEquals(2400 - 1300 - 72, expandedSubmenuPanel.y)
+        assertEquals(1080 - 924 - 36, expandedSubmenuPanel.x)
+
+        // Camera bubble clamps cleanly on Portrait <-> Landscape rotation.
+        val rotatedLandscapeCam = OverlayWindowBounds.clampCameraBubblePosition(
+            screenW = 2400,
+            screenH = 1080,
+            viewW = 360,
+            viewH = 360,
+            desiredX = 600,
+            desiredY = 1900
+        )
+        assertEquals(600, rotatedLandscapeCam.x)
+        assertEquals(1080 - 360, rotatedLandscapeCam.y)
+
+        val rotatedBackPortraitCam = OverlayWindowBounds.clampCameraBubblePosition(
+            screenW = 1080,
+            screenH = 2400,
+            viewW = 360,
+            viewH = 360,
+            desiredX = 1900,
+            desiredY = 400
+        )
+        assertEquals(1080 - 360, rotatedBackPortraitCam.x)
+        assertEquals(400, rotatedBackPortraitCam.y)
     }
 }

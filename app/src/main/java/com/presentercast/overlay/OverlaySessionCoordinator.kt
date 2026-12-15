@@ -265,12 +265,20 @@ class OverlaySessionCoordinator(
     }
 
     fun onCloseOverlayRequested() {
+        var shouldResume = false
         val shouldDetach = synchronized(lock) {
             val current = _state.value
             val detach = current.annotateMode || current.canvasWindowAttached
+            shouldResume = current.autoPausedByUi &&
+                !current.manualPaused &&
+                current.recordingState == RecordingState.PAUSED
             activeAutoPauseHolds.clear()
+            if (shouldResume) {
+                stalePauseIgnoreCount += unackedPauseCount
+            } else {
+                stalePauseIgnoreCount = 0
+            }
             unackedPauseCount = 0
-            stalePauseIgnoreCount = 0
             _state.value = current.copy(
                 overlayActive = false,
                 quickBarOpen = false,
@@ -278,9 +286,13 @@ class OverlaySessionCoordinator(
                 liveWriterOpen = false,
                 annotateMode = false,
                 canvasWindowAttached = false,
+                recordingState = if (shouldResume) RecordingState.RECORDING else current.recordingState,
                 autoPausedByUi = false
             )
             detach
+        }
+        if (shouldResume) {
+            onResumeRecording()
         }
         if (shouldDetach) {
             onDetachCanvasAfterFade()

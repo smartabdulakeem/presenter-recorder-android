@@ -44,6 +44,7 @@ class EdgePillView @JvmOverloads constructor(
     var onDragDelta: ((dx: Int, dy: Int) -> Unit)? = null
     var onDragFinished: ((rawCenterX: Float) -> Unit)? = null
     var onOutsideTouch: (() -> Unit)? = null
+    var onPanelSizeChanged: (() -> Unit)? = null
 
     var onRecordClicked: (() -> Unit)? = null
     var onPauseClicked: (() -> Unit)? = null
@@ -208,6 +209,7 @@ class EdgePillView @JvmOverloads constructor(
         toolsHeaderBtn = createActionButton("Tools: Smart ▾", 0x1FFFFFFF, 0xFFE2E8F0.toInt()) {
             toolsSectionExpanded = !toolsSectionExpanded
             renderVisibilityAndState()
+            onPanelSizeChanged?.invoke()
         }
         pinChipBtn = createPillChip("Pin: Off", 0x22FFFFFF, Color.WHITE) {
             onPinModeToggled?.invoke(!currentState.pinnedMode)
@@ -235,6 +237,7 @@ class EdgePillView @JvmOverloads constructor(
         cameraHeaderBtn = createActionButton("Camera Frame ▾", 0x1FFFFFFF, 0xFFE2E8F0.toInt()) {
             cameraSectionExpanded = !cameraSectionExpanded
             renderVisibilityAndState()
+            onPanelSizeChanged?.invoke()
         }
         cameraToggleChip = createPillChip("Cam: Off", 0x26FFFFFF, Color.WHITE) {
             onCameraToggleClicked?.invoke()

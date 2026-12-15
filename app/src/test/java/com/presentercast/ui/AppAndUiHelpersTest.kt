@@ -117,4 +117,60 @@ class AppAndUiHelpersTest {
         assertTrue(RING_COLOR_PRESETS.any { it.argb == defaults.cameraRingColorArgb })
         assertTrue(SOLID_BG_COLOR_PRESETS.any { it.argb == defaults.cameraSolidBgColorArgb })
     }
+
+    @Test
+    fun presenterLabelSyncStateDoesNotRevertDraftOnBlurWhileEditIsInFlight() {
+        val sync = PresenterLabelSyncState(initialPersisted = "Old")
+
+        // User edits and blurs before debounce/DataStore finishes.
+        sync.onDraftChanged("New")
+        assertEquals("New", sync.commitIfNeeded())
+        assertEquals(null, sync.commitIfNeeded())
+
+        // Stale persisted value emitted while DataStore edit is in flight does not revert draft.
+        assertFalse(sync.onPersistedChanged(persistedValue = "Old", isFocused = false))
+        assertEquals("New", sync.draft)
+        assertEquals(null, sync.commitIfNeeded())
+
+        // Committed value arrives cleanly without reverting or re-committing.
+        assertFalse(sync.onPersistedChanged(persistedValue = "New", isFocused = false))
+        assertEquals("New", sync.draft)
+
+        // Genuine external change (e.g., Reset All Settings) syncs when unfocused.
+        assertTrue(sync.onPersistedChanged(persistedValue = "", isFocused = false))
+        assertEquals("", sync.draft)
+        assertEquals("", sync.lastCommittedValue)
+    }
+
+    @Test
+    fun presenterLabelSyncStateAbsorbsEarlierInFlightCommitWhenNewerCommitPending() {
+        val sync = PresenterLabelSyncState(initialPersisted = "")
+
+        // Debounce commits "Dr.", then user types "Dr. Ali" and blurs immediately.
+        sync.onDraftChanged("Dr.")
+        assertEquals("Dr.", sync.commitIfNeeded())
+        sync.onDraftChanged("Dr. Ali")
+        assertEquals("Dr. Ali", sync.commitIfNeeded())
+
+        // Earlier DataStore emission ("Dr.") must NOT revert draft away from "Dr. Ali".
+        assertFalse(sync.onPersistedChanged(persistedValue = "Dr.", isFocused = false))
+        assertEquals("Dr. Ali", sync.draft)
+
+        // Final commit ("Dr. Ali") settles pending queue cleanly.
+        assertFalse(sync.onPersistedChanged(persistedValue = "Dr. Ali", isFocused = false))
+        assertEquals("Dr. Ali", sync.draft)
+
+        // Subsequent external Reset applies normally.
+        assertTrue(sync.onPersistedChanged(persistedValue = "", isFocused = false))
+        assertEquals("", sync.draft)
+
+        // Conflated round-trip ("A" -> "AB" -> "A") followed by external Reset still applies.
+        val roundTripSync = PresenterLabelSyncState(initialPersisted = "A")
+        roundTripSync.onDraftChanged("AB")
+        assertEquals("AB", roundTripSync.commitIfNeeded())
+        roundTripSync.onDraftChanged("A")
+        assertEquals("A", roundTripSync.commitIfNeeded())
+        assertTrue(roundTripSync.onPersistedChanged(persistedValue = "", isFocused = false))
+        assertEquals("", roundTripSync.draft)
+    }
 }

@@ -211,6 +211,20 @@ class LiveWriterActivity : ComponentActivity() {
         }
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (!isFinishing && !notifiedService) {
+            cancelAndFinish()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations && !isFinishing) {
+            cancelAndFinish()
+        }
+    }
+
     override fun onDestroy() {
         if (isFinishing && !notifiedService) {
             notifiedService = true

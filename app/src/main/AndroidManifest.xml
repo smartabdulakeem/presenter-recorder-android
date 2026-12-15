@@ -51,7 +51,7 @@
         <service
             android:name=".overlay.PresenterOverlayService"
             android:exported="false"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="specialUse|camera">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Floating teaching annotation and presenter overlay" />

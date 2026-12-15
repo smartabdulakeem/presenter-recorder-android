@@ -782,49 +782,108 @@ private fun SettingColorPresetRow(
     }
 }
 
+/**
+ * Pure state tracker preventing blur/recomposition races from reverting [PresenterLabelField]
+ * drafts to stale DataStore values while an asynchronous edit is in flight.
+ */
+internal class PresenterLabelSyncState(initialPersisted: String) {
+    var draft: String = initialPersisted
+        private set
+    var lastCommittedValue: String = initialPersisted
+        private set
+    private var lastObservedPersisted: String = initialPersisted
+    private val pendingCommits = ArrayDeque<String>()
+
+    fun onDraftChanged(newDraft: String) {
+        draft = newDraft
+    }
+
+    fun commitIfNeeded(value: String = draft): String? {
+        if (value == lastCommittedValue) return null
+        lastCommittedValue = value
+        if (pendingCommits.size >= 32) {
+            pendingCommits.removeFirst()
+        }
+        pendingCommits.addLast(value)
+        return value
+    }
+
+    fun onPersistedChanged(persistedValue: String, isFocused: Boolean): Boolean {
+        val previousPersisted = lastObservedPersisted
+        lastObservedPersisted = persistedValue
+
+        val matchIdx = pendingCommits.indexOf(persistedValue)
+        if (matchIdx >= 0) {
+            repeat(matchIdx + 1) { pendingCommits.removeFirst() }
+            return false
+        }
+        if (pendingCommits.isNotEmpty()) {
+            // Keep protecting the pending draft until our in-flight commit settles, unless
+            // a round-trip edit already returned to previousPersisted and a new external value arrived.
+            if (lastCommittedValue != previousPersisted || persistedValue == previousPersisted) {
+                return false
+            }
+            pendingCommits.clear()
+        }
+        if (!isFocused && persistedValue != lastCommittedValue) {
+            draft = persistedValue
+            lastCommittedValue = persistedValue
+            return true
+        }
+        return false
+    }
+}
+
 @Composable
 private fun PresenterLabelField(
     persistedValue: String,
     onCommit: (String) -> Unit
 ) {
+    val syncState = remember { PresenterLabelSyncState(persistedValue) }
     var draft by remember { mutableStateOf(persistedValue) }
     var isFocused by remember { mutableStateOf(false) }
 
-    val latestDraft by rememberUpdatedState(draft)
-    val latestPersisted by rememberUpdatedState(persistedValue)
+    val latestIsFocused by rememberUpdatedState(isFocused)
     val latestCommit by rememberUpdatedState(onCommit)
 
-    LaunchedEffect(persistedValue, isFocused) {
-        if (!isFocused && draft != persistedValue) {
-            draft = persistedValue
+    fun flushCommit(value: String) {
+        syncState.commitIfNeeded(value)?.let { committed ->
+            latestCommit(committed)
+        }
+    }
+
+    LaunchedEffect(persistedValue) {
+        if (syncState.onPersistedChanged(persistedValue, latestIsFocused)) {
+            draft = syncState.draft
         }
     }
 
     LaunchedEffect(draft) {
-        if (draft != persistedValue) {
+        if (draft != syncState.lastCommittedValue) {
             delay(150L)
-            onCommit(draft)
+            flushCommit(draft)
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            if (latestDraft != latestPersisted) {
-                latestCommit(latestDraft)
-            }
+            flushCommit(syncState.draft)
         }
     }
 
     OutlinedTextField(
         value = draft,
-        onValueChange = { draft = it },
+        onValueChange = { next ->
+            syncState.onDraftChanged(next)
+            draft = next
+        },
         modifier = Modifier
             .fillMaxWidth()
             .onFocusChanged { focusState ->
                 val wasFocused = isFocused
                 isFocused = focusState.isFocused
-                if (wasFocused && !focusState.isFocused && draft != persistedValue) {
-                    onCommit(draft)
+                if (wasFocused && !focusState.isFocused) {
+                    flushCommit(draft)
                 }
             },
         label = { Text("Presenter label text (name / topic / RTL)") },

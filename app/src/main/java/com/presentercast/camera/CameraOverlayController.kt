@@ -35,8 +35,10 @@ import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.imagesegmenter.ImageSegmenter
+import com.presentercast.overlay.OverlayWindowBounds
 import com.presentercast.settings.AppSettings
 import com.presentercast.settings.CameraResolution
+import java.nio.ByteOrder
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -129,6 +131,7 @@ class MediaPipeMaskSegmenter(
                         return outputMask
                     }
                     val buffer = ByteBufferExtractor.extract(maskImg)
+                    buffer.order(ByteOrder.nativeOrder())
                     buffer.rewind()
                     val floatBuf = buffer.asFloatBuffer()
                     val maskCount = maskW * maskH
@@ -339,6 +342,7 @@ class CameraOverlayController(
         cpuFactory = { MediaPipeMaskSegmenter(appContext, MediaPipeMaskSegmenter.DEFAULT_MODEL_ASSET_PATH, useGpu = false) }
     )
 
+    private val commandLock = Any()
     private val sessionGeneration = AtomicLong(0L)
     @Volatile
     private var currentState: CameraBubbleState = CameraBubbleState.fromSettings(AppSettings())
@@ -363,10 +367,16 @@ class CameraOverlayController(
     private var compositedArgbBuffer: IntArray = IntArray(0)
 
     fun enable(settings: AppSettings, voiceLevel: StateFlow<Float>) {
+        if (!hasCameraPermission()) {
+            return
+        }
         val nextState = CameraBubbleState.fromSettings(settings)
-        _isEnabled.value = true
-        runOnMain {
-            enableOnMain(nextState, voiceLevel)
+        synchronized(commandLock) {
+            _isEnabled.value = true
+            val gen = sessionGeneration.incrementAndGet()
+            runOnMain {
+                enableOnMain(nextState, voiceLevel, gen)
+            }
         }
     }
 
@@ -426,17 +436,47 @@ class CameraOverlayController(
         }
     }
 
-    fun disable() {
-        _isEnabled.value = false
-        sessionGeneration.incrementAndGet()
-        pipeline.release()
+    fun onDisplayConfigurationChanged() {
         runOnMain {
-            disableOnMain()
+            if (!_isEnabled.value) return@runOnMain
+            val view = overlayView ?: return@runOnMain
+            clampWindowPositionToScreen()
+            view.post { clampWindowPositionToScreen() }
         }
     }
 
-    private fun enableOnMain(nextState: CameraBubbleState, voiceLevel: StateFlow<Float>) {
-        if (!_isEnabled.value) return
+    fun disable() {
+        synchronized(commandLock) {
+            _isEnabled.value = false
+            sessionGeneration.incrementAndGet()
+            pipeline.release()
+            runOnMain {
+                disableOnMain()
+            }
+        }
+    }
+
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+
+    private fun enableOnMain(
+        nextState: CameraBubbleState,
+        voiceLevel: StateFlow<Float>,
+        gen: Long
+    ) {
+        if (gen != sessionGeneration.get() || !_isEnabled.value) return
+        if (!hasCameraPermission()) {
+            synchronized(commandLock) {
+                if (gen == sessionGeneration.get()) {
+                    _isEnabled.value = false
+                    pipeline.release()
+                }
+            }
+            return
+        }
         if (overlayView != null) {
             // Already active: update state, voice collector, and camera binding if needed.
             val prev = currentState
@@ -448,16 +488,17 @@ class CameraOverlayController(
             pipeline.setBackgroundMode(currentState.backgroundMode)
             overlayView?.updateState(currentState)
             restartVoiceCollector(voiceLevel)
-            if (currentState.useFrontCamera != prev.useFrontCamera ||
+            if (cameraProvider == null) {
+                requestCameraProviderAndBind(gen)
+            } else if (currentState.useFrontCamera != prev.useFrontCamera ||
                 currentState.resolution != prev.resolution ||
                 currentState.fpsCap != prev.fpsCap
             ) {
-                bindCameraIfReady(sessionGeneration.get())
+                bindCameraIfReady(gen)
             }
             return
         }
 
-        val gen = sessionGeneration.incrementAndGet()
         currentState = nextState
         pipeline.setBackgroundMode(nextState.backgroundMode)
 
@@ -489,8 +530,12 @@ class CameraOverlayController(
         try {
             windowManager.addView(view, params)
         } catch (_: Throwable) {
-            _isEnabled.value = false
-            pipeline.release()
+            synchronized(commandLock) {
+                if (gen == sessionGeneration.get()) {
+                    _isEnabled.value = false
+                    pipeline.release()
+                }
+            }
             return
         }
 
@@ -507,14 +552,10 @@ class CameraOverlayController(
             }
         }
 
-        val hasCameraPermission = ContextCompat.checkSelfPermission(
-            appContext,
-            Manifest.permission.CAMERA
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasCameraPermission) {
-            return
-        }
+        requestCameraProviderAndBind(gen)
+    }
 
+    private fun requestCameraProviderAndBind(gen: Long) {
         val providerFuture = ProcessCameraProvider.getInstance(appContext)
         providerFuture.addListener(
             {
@@ -822,17 +863,29 @@ class CameraOverlayController(
         val view = overlayView ?: return
         val params = layoutParams ?: return
         val (screenW, screenH) = resolveScreenSize()
-        val viewW = if (view.width > 0) view.width else view.measuredWidth
-        val viewH = if (view.height > 0) view.height else view.measuredHeight
-        val maxX = (screenW - viewW).coerceAtLeast(0)
-        val maxY = (screenH - viewH).coerceAtLeast(0)
-        val clampedX = params.x.coerceIn(0, maxX)
-        val clampedY = params.y.coerceIn(0, maxY)
-        if (clampedX != params.x || clampedY != params.y) {
-            params.x = clampedX
-            params.y = clampedY
-            rememberedX = clampedX
-            rememberedY = clampedY
+        val viewW = when {
+            view.width > 0 -> view.width
+            view.measuredWidth > 0 -> view.measuredWidth
+            else -> dpToPx(64)
+        }
+        val viewH = when {
+            view.height > 0 -> view.height
+            view.measuredHeight > 0 -> view.measuredHeight
+            else -> dpToPx(64)
+        }
+        val clamped = OverlayWindowBounds.clampCameraBubblePosition(
+            screenW = screenW,
+            screenH = screenH,
+            viewW = viewW,
+            viewH = viewH,
+            desiredX = params.x,
+            desiredY = params.y
+        )
+        if (clamped.x != params.x || clamped.y != params.y) {
+            params.x = clamped.x
+            params.y = clamped.y
+            rememberedX = clamped.x
+            rememberedY = clamped.y
             runCatching { windowManager.updateViewLayout(view, params) }
         }
     }
@@ -858,10 +911,6 @@ class CameraOverlayController(
         (dp * appContext.resources.displayMetrics.density).toInt()
 
     private fun runOnMain(block: () -> Unit) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            block()
-        } else {
-            mainHandler.post(block)
-        }
+        mainHandler.post(block)
     }
 }
