@@ -52,9 +52,6 @@ class ScreenRecorderEngine(
     private var paused = false
 
     @Volatile
-    private var startClockUs = 0L
-
-    @Volatile
     private var lastPauseClockUs = Long.MAX_VALUE
 
     @Volatile
@@ -144,7 +141,6 @@ class ScreenRecorderEngine(
                 }
 
                 val nowUs = System.nanoTime() / 1_000L
-                startClockUs = nowUs
                 videoClock.start(nowUs)
 
                 this.virtualDisplay = mediaProjection.createVirtualDisplay(
@@ -366,15 +362,8 @@ class ScreenRecorderEngine(
         }
     }
 
-    private fun normalizeVideoPtsUs(rawPtsUs: Long): Long {
-        if (rawPtsUs <= 0L) return System.nanoTime() / 1_000L
-        val driftUs = kotlin.math.abs(rawPtsUs - startClockUs)
-        return if (driftUs > MAX_CLOCK_EPOCH_DRIFT_US) {
-            System.nanoTime() / 1_000L
-        } else {
-            rawPtsUs
-        }
-    }
+    private fun normalizeVideoPtsUs(rawPtsUs: Long): Long =
+        normalizeVideoPtsUs(rawPtsUs = rawPtsUs, nowUs = System.nanoTime() / 1_000L)
 
     private fun writeOrQueueVideoBuffer(
         outBuf: ByteBuffer,
@@ -578,14 +567,24 @@ class ScreenRecorderEngine(
         runCatching { codec.release() }
     }
 
-    private companion object {
-        const val VIRTUAL_DISPLAY_NAME = "PresenterCast-Display"
-        const val I_FRAME_INTERVAL_SECONDS = 1
-        const val REPEAT_FRAME_AFTER_US = 100_000
-        const val DRAIN_TIMEOUT_US = 10_000L
-        const val VIDEO_STOP_JOIN_TIMEOUT_MS = 2_500L
-        const val AUDIO_FORMAT_WAIT_TIMEOUT_MS = 1_500L
-        const val MAX_PENDING_PACKETS = 512
-        const val MAX_CLOCK_EPOCH_DRIFT_US = 60_000_000L
+    internal companion object {
+        private const val VIRTUAL_DISPLAY_NAME = "PresenterCast-Display"
+        private const val I_FRAME_INTERVAL_SECONDS = 1
+        private const val REPEAT_FRAME_AFTER_US = 100_000
+        private const val DRAIN_TIMEOUT_US = 10_000L
+        private const val VIDEO_STOP_JOIN_TIMEOUT_MS = 2_500L
+        private const val AUDIO_FORMAT_WAIT_TIMEOUT_MS = 1_500L
+        private const val MAX_PENDING_PACKETS = 512
+        private const val MAX_CLOCK_EPOCH_DRIFT_US = 60_000_000L
+
+        internal fun normalizeVideoPtsUs(rawPtsUs: Long, nowUs: Long): Long {
+            if (rawPtsUs <= 0L) return nowUs
+            val driftUs = kotlin.math.abs(rawPtsUs - nowUs)
+            return if (driftUs > MAX_CLOCK_EPOCH_DRIFT_US) {
+                nowUs
+            } else {
+                rawPtsUs
+            }
+        }
     }
 }

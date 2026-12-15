@@ -97,4 +97,36 @@ class PauseOffsetClockTest {
         assertFalse(clock.isPaused())
         assertNull(clock.adjustPtsUs(2_000_000L))
     }
+
+    @Test
+    fun longRecordingBeyond120SecondsPreservesHardwarePtsWhileWrongEpochFallsBack() {
+        val clock = PauseOffsetClock()
+        val startClockUs = 500_000_000L
+        clock.start(startClockUs)
+
+        // Advance > 120 seconds (plus a 70-second pause) into the recording
+        clock.pause(startClockUs + 20_000_000L)
+        clock.resume(startClockUs + 90_000_000L)
+
+        val nowUs = startClockUs + 150_000_000L
+        val hardwareRawPtsUs = nowUs - 16_667L
+        val normalizedHardwarePts = ScreenRecorderEngine.normalizeVideoPtsUs(
+            rawPtsUs = hardwareRawPtsUs,
+            nowUs = nowUs
+        )
+        assertEquals(hardwareRawPtsUs, normalizedHardwarePts)
+
+        val adjusted = clock.adjustPtsUs(normalizedHardwarePts)
+        assertEquals(80_000_000L - 16_667L, adjusted)
+
+        // Genuine wrong-epoch or non-positive timestamps fall back to current monotonic clock
+        assertEquals(
+            nowUs,
+            ScreenRecorderEngine.normalizeVideoPtsUs(rawPtsUs = 16_667L, nowUs = nowUs)
+        )
+        assertEquals(
+            nowUs,
+            ScreenRecorderEngine.normalizeVideoPtsUs(rawPtsUs = 0L, nowUs = nowUs)
+        )
+    }
 }
