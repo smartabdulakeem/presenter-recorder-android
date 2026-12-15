@@ -28,6 +28,23 @@
             android:launchMode="singleTop"
             android:theme="@style/Theme.PresenterCast.Transparent" />
 
+        <activity
+            android:name=".overlay.LiveWriterActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.PresenterCast.Transparent"
+            android:windowSoftInputMode="stateVisible|adjustResize" />
+
+        <service
+            android:name=".overlay.PresenterOverlayService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Floating teaching annotation and presenter overlay" />
+        </service>
+
         <service
             android:name=".recording.RecordingService"
             android:exported="false"

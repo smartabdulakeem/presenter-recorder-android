@@ -1,0 +1,997 @@
+package com.presentercast.overlay
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
+import android.util.DisplayMetrics
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.WindowManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import com.presentercast.annotation.AnnotationTool
+import com.presentercast.annotation.RecognizedShape
+import com.presentercast.audio.AudioCaptureCoordinator
+import com.presentercast.camera.CameraOverlayController
+import com.presentercast.decks.CalloutCard
+import com.presentercast.decks.CalloutDeck
+import com.presentercast.decks.DeckRepository
+import com.presentercast.decks.toDeckValue
+import com.presentercast.recording.ProjectionConsentActivity
+import com.presentercast.recording.RecordingService
+import com.presentercast.recording.RecordingState
+import com.presentercast.settings.AppSettings
+import com.presentercast.settings.CardPosition
+import com.presentercast.settings.EdgeSide
+import com.presentercast.settings.SettingsRepository
+import com.presentercast.settings.SfxStyle
+import java.io.File
+import java.time.Instant
+import java.util.UUID
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+
+/**
+ * Shared dependencies injected by the Application container (or safely constructed standalone
+ * when [PresenterOverlayService.coordinatorProvider] is null).
+ */
+data class OverlayDependencies(
+    val settingsRepository: SettingsRepository,
+    val deckRepository: DeckRepository,
+    val audioCaptureCoordinator: AudioCaptureCoordinator
+)
+
+/**
+ * Persistent foreground overlay service (`FOREGROUND_SERVICE_TYPE_SPECIAL_USE`) managing the
+ * 4 independent `WindowManager` overlay windows:
+ * 1. [EdgePillView] (`WRAP_CONTENT`, persistent across recording takes)
+ * 2. [AnnotationOverlayView] (`MATCH_PARENT`, attached strictly during Annotate Mode and
+ *    detached after fast 200ms fade so Android 12+ never drops touches on underlying apps)
+ * 3. [PopUpCalloutView] (`WRAP_CONTENT`, animated multilingual callout cards)
+ * 4. [CameraOverlayController] (`WRAP_CONTENT`, lazy-loaded CameraX + MediaPipe bubble)
+ */
+class PresenterOverlayService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var dependencies: OverlayDependencies
+    private lateinit var cameraOverlayController: CameraOverlayController
+    private lateinit var sessionCoordinator: OverlaySessionCoordinator
+    private var installedFallbackAudioProvider = false
+
+    private var latestSettings: AppSettings = AppSettings()
+    private var latestDecks: List<CalloutDeck> = emptyList()
+    private var selectedDeckId: String? = null
+    private var previousRecordingState: RecordingState = RecordingState.IDLE
+
+    // Window 1: Persistent Edge Pill + Quick Bar / Deck Drawer
+    private var edgePillView: EdgePillView? = null
+    private var edgePillParams: WindowManager.LayoutParams? = null
+    private var rememberedCollapsedY: Int? = null
+    private var wasMenuExpanded: Boolean = false
+
+    // Window 2: Annotation Canvas (attached ONLY in Annotate Mode)
+    private var annotationOverlayView: AnnotationOverlayView? = null
+    private var annotationParams: WindowManager.LayoutParams? = null
+
+    // Window 3: Pop-Up Callout Card
+    private var popUpCalloutView: PopUpCalloutView? = null
+    private var popUpCalloutParams: WindowManager.LayoutParams? = null
+    private var pendingPopRunnable: Runnable? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        windowManager = getSystemService(WindowManager::class.java)
+        dependencies = coordinatorProvider?.invoke() ?: createFallbackDependencies()
+        cameraOverlayController = CameraOverlayController(this, windowManager)
+
+        sessionCoordinator = OverlaySessionCoordinator(
+            onPauseRecording = {
+                if (RecordingService.state.value == RecordingState.RECORDING) {
+                    runCatching { startService(RecordingService.pauseIntent(this)) }
+                }
+            },
+            onResumeRecording = {
+                if (RecordingService.state.value == RecordingState.PAUSED) {
+                    runCatching { startService(RecordingService.resumeIntent(this)) }
+                }
+            },
+            onDetachCanvasAfterFade = {
+                detachCanvasAfterQuickExitFade()
+            }
+        )
+
+        observeStreams()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureNotificationChannel()
+        startForegroundSpecialUse()
+
+        when (intent?.action) {
+            ACTION_STOP -> {
+                shutdownOverlayAndStopSelf()
+                return START_NOT_STICKY
+            }
+
+            ACTION_TOGGLE_ANNOTATE -> {
+                if (!ensureOverlayPermissionOrStop()) return START_NOT_STICKY
+                ensureStarted()
+                if (sessionCoordinator.state.value.annotateMode) {
+                    sessionCoordinator.exitAnnotateMode()
+                } else {
+                    if (sessionCoordinator.state.value.quickBarOpen) {
+                        sessionCoordinator.closeQuickBar()
+                    }
+                    if (sessionCoordinator.state.value.deckDrawerOpen) {
+                        sessionCoordinator.closeDeckDrawer()
+                    }
+                    attachOrShowCanvasWindow()
+                    sessionCoordinator.enterAnnotateMode()
+                }
+            }
+
+            ACTION_POP_LIVE_CALLOUT -> {
+                if (!ensureOverlayPermissionOrStop()) return START_NOT_STICKY
+                ensureStarted()
+                val text = intent.getStringExtra(EXTRA_CALLOUT_TEXT)?.trim().orEmpty()
+                val saveToDeckId = intent.getStringExtra(EXTRA_SAVE_TO_DECK_ID)?.takeIf { it.isNotBlank() }
+                val wasAutoPausedForWriter = sessionCoordinator.state.value.autoPausedByUi &&
+                    sessionCoordinator.state.value.liveWriterOpen
+
+                sessionCoordinator.closeLiveWriter()
+
+                if (text.isNotEmpty()) {
+                    val card = CalloutCard(
+                        id = UUID.randomUUID().toString(),
+                        text = text,
+                        position = latestSettings.defaultCardPosition.toDeckValue(),
+                        theme = latestSettings.defaultCardTheme.toDeckValue(),
+                        holdSeconds = latestSettings.calloutHoldSeconds
+                    )
+                    if (saveToDeckId != null) {
+                        persistCardToDeck(saveToDeckId, card)
+                    }
+                    schedulePopAfterUiResume(card, delayMs = if (wasAutoPausedForWriter) 100L else 0L)
+                }
+            }
+
+            ACTION_LIVE_WRITER_CLOSED -> {
+                if (_isRunning.value) {
+                    sessionCoordinator.closeLiveWriter()
+                } else {
+                    shutdownOverlayAndStopSelf()
+                }
+            }
+
+            else -> {
+                if (!ensureOverlayPermissionOrStop()) return START_NOT_STICKY
+                ensureStarted()
+            }
+        }
+
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        cancelPendingPop()
+        detachAllWindows()
+        runCatching { cameraOverlayController.disable() }
+        if (installedFallbackAudioProvider) {
+            RecordingService.audioCoordinatorProvider = null
+            installedFallbackAudioProvider = false
+        }
+        _isRunning.value = false
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun ensureOverlayPermissionOrStop(): Boolean {
+        if (!Settings.canDrawOverlays(this)) {
+            shutdownOverlayAndStopSelf()
+            return false
+        }
+        return true
+    }
+
+    private fun ensureStarted() {
+        if (!_isRunning.value) {
+            _isRunning.value = true
+            sessionCoordinator.startOverlay()
+        }
+        sessionCoordinator.syncRecordingState(RecordingService.state.value)
+        attachEdgePillWindowIfNeeded()
+        updateOverlayNotification(sessionCoordinator.state.value)
+    }
+
+    private fun observeStreams() {
+        serviceScope.launch {
+            dependencies.settingsRepository.settings.collect { settings ->
+                val clamped = settings.clamped()
+                val sideChanged = clamped.edgePillSide != latestSettings.edgePillSide
+                latestSettings = clamped
+
+                annotationOverlayView?.updateSettings(clamped)
+                if (cameraOverlayController.isEnabled.value) {
+                    cameraOverlayController.updateSettings(clamped)
+                }
+                if (sideChanged) {
+                    snapEdgePillToSide(clamped.edgePillSide)
+                }
+                pushEdgePillUiState()
+            }
+        }
+
+        serviceScope.launch {
+            dependencies.deckRepository.decks.collect { decks ->
+                latestDecks = decks
+                if (selectedDeckId == null || decks.none { it.deckId == selectedDeckId }) {
+                    selectedDeckId = decks.firstOrNull()?.deckId
+                }
+                pushEdgePillUiState()
+            }
+        }
+
+        serviceScope.launch {
+            combine(
+                RecordingService.state,
+                RecordingService.countdownRemaining
+            ) { recState, countdown ->
+                recState to countdown
+            }.collect { (recState, _) ->
+                if (recState == RecordingState.IDLE && previousRecordingState != RecordingState.IDLE) {
+                    sessionCoordinator.onRecordingStopped()
+                } else {
+                    sessionCoordinator.syncRecordingState(recState)
+                }
+                previousRecordingState = recState
+                pushEdgePillUiState()
+            }
+        }
+
+        serviceScope.launch {
+            combine(
+                sessionCoordinator.state,
+                cameraOverlayController.isEnabled
+            ) { uiState, _ ->
+                uiState
+            }.collect { uiState ->
+                if (uiState.annotateMode && uiState.canvasWindowAttached) {
+                    attachOrShowCanvasWindow()
+                }
+                annotationOverlayView?.setActiveTool(uiState.activeTool)
+                annotationOverlayView?.setPinnedMode(uiState.pinnedMode)
+                pushEdgePillUiState()
+                if (_isRunning.value) {
+                    updateOverlayNotification(uiState)
+                }
+            }
+        }
+    }
+
+    private fun attachEdgePillWindowIfNeeded() {
+        if (edgePillView != null) {
+            pushEdgePillUiState()
+            return
+        }
+
+        val view = EdgePillView(this).apply {
+            onPillTapped = {
+                if (sessionCoordinator.state.value.quickBarOpen) {
+                    sessionCoordinator.closeQuickBar()
+                } else {
+                    sessionCoordinator.openQuickBar(latestSettings)
+                }
+            }
+
+            onPillLongPressed = {
+                if (sessionCoordinator.state.value.annotateMode) {
+                    sessionCoordinator.exitAnnotateMode()
+                } else {
+                    attachOrShowCanvasWindow()
+                    sessionCoordinator.enterAnnotateMode()
+                }
+            }
+
+            onDragDelta = { dx, dy ->
+                shiftEdgePill(dx, dy)
+            }
+
+            onDragFinished = { rawCenterX ->
+                val (screenW, _) = resolveScreenSize()
+                val newSide = if (rawCenterX < screenW * 0.5f) EdgeSide.LEFT else EdgeSide.RIGHT
+                val sideChanged = newSide != latestSettings.edgePillSide
+                if (sideChanged) {
+                    latestSettings = latestSettings.copy(edgePillSide = newSide)
+                }
+                snapEdgePillToSide(newSide)
+                pushEdgePillUiState()
+                if (sideChanged) {
+                    serviceScope.launch(Dispatchers.IO) {
+                        dependencies.settingsRepository.update { it.copy(edgePillSide = newSide) }
+                    }
+                }
+            }
+
+            onOutsideTouch = {
+                val state = sessionCoordinator.state.value
+                if (!state.liveWriterOpen) {
+                    if (state.deckDrawerOpen) sessionCoordinator.closeDeckDrawer()
+                    if (state.quickBarOpen) sessionCoordinator.closeQuickBar()
+                }
+            }
+
+            onRecordClicked = {
+                sessionCoordinator.closeQuickBar()
+                if (RecordingService.state.value == RecordingState.IDLE) {
+                    runCatching { startActivity(ProjectionConsentActivity.createIntent(this@PresenterOverlayService)) }
+                }
+            }
+
+            onPauseClicked = {
+                sessionCoordinator.onManualPause()
+            }
+
+            onResumeClicked = {
+                sessionCoordinator.onManualResume()
+                sessionCoordinator.closeQuickBar()
+            }
+
+            onStopClicked = {
+                runCatching { startService(RecordingService.stopTakeIntent(this@PresenterOverlayService)) }
+                sessionCoordinator.onRecordingStopped()
+                sessionCoordinator.closeQuickBar()
+            }
+
+            onAnnotateToggleClicked = {
+                val wasAnnotate = sessionCoordinator.state.value.annotateMode
+                sessionCoordinator.closeQuickBar()
+                if (wasAnnotate) {
+                    sessionCoordinator.exitAnnotateMode()
+                } else {
+                    attachOrShowCanvasWindow()
+                    sessionCoordinator.enterAnnotateMode()
+                }
+            }
+
+            onToolSelected = { tool ->
+                sessionCoordinator.selectTool(tool)
+            }
+
+            onPinModeToggled = { pinned ->
+                sessionCoordinator.setPinnedMode(pinned)
+                serviceScope.launch(Dispatchers.IO) {
+                    dependencies.settingsRepository.update { it.copy(pinModeEnabled = pinned) }
+                }
+            }
+
+            onOpenDeckDrawerClicked = {
+                // Open Deck Drawer BEFORE closing Quick Bar so auto-pause remains held continuously.
+                sessionCoordinator.openDeckDrawer(latestSettings)
+                sessionCoordinator.closeQuickBar()
+            }
+
+            onLiveWriteClicked = {
+                launchLiveWriter()
+            }
+
+            onCloseMenuClicked = {
+                val state = sessionCoordinator.state.value
+                if (state.deckDrawerOpen) sessionCoordinator.closeDeckDrawer()
+                if (state.quickBarOpen) sessionCoordinator.closeQuickBar()
+            }
+
+            onCloseOverlayClicked = {
+                shutdownOverlayAndStopSelf()
+            }
+
+            onDeckSelected = { deckId ->
+                selectedDeckId = deckId
+                pushEdgePillUiState()
+            }
+
+            onCardSelected = { card ->
+                val wasAutoPaused = sessionCoordinator.state.value.autoPausedByUi
+                sessionCoordinator.closeDeckDrawer()
+                schedulePopAfterUiResume(card, delayMs = if (wasAutoPaused) 80L else 0L)
+            }
+
+            onCameraToggleClicked = {
+                if (cameraOverlayController.isEnabled.value) {
+                    cameraOverlayController.disable()
+                } else {
+                    cameraOverlayController.enable(
+                        settings = latestSettings,
+                        voiceLevel = dependencies.audioCaptureCoordinator.micVoiceLevel
+                    )
+                }
+                pushEdgePillUiState()
+            }
+
+            onCameraFacingToggleClicked = {
+                updateCameraSetting { it.copy(useFrontCamera = !it.useFrontCamera) }
+            }
+
+            onCameraShapeSelected = { shape ->
+                updateCameraSetting { it.copy(cameraShape = shape) }
+            }
+
+            onCameraSizeSelected = { size ->
+                updateCameraSetting { it.copy(cameraSizePreset = size) }
+            }
+
+            onCameraRingSelected = { ring ->
+                updateCameraSetting { it.copy(cameraRingStyle = ring) }
+            }
+
+            onCameraBackgroundSelected = { mode ->
+                updateCameraSetting { it.copy(cameraBackgroundMode = mode) }
+            }
+        }
+
+        val (screenW, screenH) = resolveScreenSize()
+        val initialY = rememberedCollapsedY ?: (screenH * 0.34f).roundToInt()
+        rememberedCollapsedY = initialY
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = if (latestSettings.edgePillSide == EdgeSide.RIGHT) {
+                (screenW - dpToPx(44)).coerceAtLeast(0)
+            } else {
+                0
+            }
+            y = initialY.coerceIn(dpToPx(48), (screenH - dpToPx(96)).coerceAtLeast(dpToPx(48)))
+        }
+
+        val added = runCatching { windowManager.addView(view, params) }.isSuccess
+        if (!added) {
+            shutdownOverlayAndStopSelf()
+            return
+        }
+        edgePillView = view
+        edgePillParams = params
+        pushEdgePillUiState()
+        view.post { snapEdgePillToSide(latestSettings.edgePillSide) }
+    }
+
+    private fun pushEdgePillUiState() {
+        val view = edgePillView ?: return
+        val uiState = sessionCoordinator.state.value
+        val expanded = uiState.quickBarOpen || uiState.deckDrawerOpen
+
+        view.updateState(
+            uiState = uiState,
+            settings = latestSettings,
+            countdownRemaining = RecordingService.countdownRemaining.value,
+            cameraEnabled = cameraOverlayController.isEnabled.value,
+            decks = latestDecks,
+            activeDeckId = selectedDeckId
+        )
+
+        if (expanded != wasMenuExpanded) {
+            wasMenuExpanded = expanded
+            view.post {
+                if (expanded) {
+                    alignExpandedPanelOnScreen()
+                } else {
+                    snapEdgePillToSide(latestSettings.edgePillSide)
+                }
+            }
+        } else if (expanded) {
+            view.post { alignExpandedPanelOnScreen() }
+        }
+    }
+
+    private fun shiftEdgePill(dx: Int, dy: Int) {
+        val view = edgePillView ?: return
+        val params = edgePillParams ?: return
+        val (screenW, screenH) = resolveScreenSize()
+        val viewW = if (view.width > 0) view.width else dpToPx(40)
+        val viewH = if (view.height > 0) view.height else dpToPx(64)
+        val topPad = dpToPx(32)
+        val bottomPad = dpToPx(32)
+        val maxX = (screenW - viewW).coerceAtLeast(0)
+        val maxY = (screenH - viewH - bottomPad).coerceAtLeast(topPad)
+
+        params.x = (params.x + dx).coerceIn(0, maxX)
+        params.y = (params.y + dy).coerceIn(topPad, maxY)
+        rememberedCollapsedY = params.y
+        runCatching { windowManager.updateViewLayout(view, params) }
+    }
+
+    private fun snapEdgePillToSide(side: EdgeSide) {
+        val view = edgePillView ?: return
+        val params = edgePillParams ?: return
+        val (screenW, screenH) = resolveScreenSize()
+        val viewW = if (view.width > 0) view.width else dpToPx(40)
+        val viewH = if (view.height > 0) view.height else dpToPx(64)
+        val topPad = dpToPx(32)
+        val bottomPad = dpToPx(32)
+        val maxX = (screenW - viewW).coerceAtLeast(0)
+        val maxY = (screenH - viewH - bottomPad).coerceAtLeast(topPad)
+
+        params.x = if (side == EdgeSide.RIGHT) maxX else 0
+        val desiredY = rememberedCollapsedY ?: params.y
+        params.y = desiredY.coerceIn(topPad, maxY)
+        rememberedCollapsedY = params.y
+        runCatching { windowManager.updateViewLayout(view, params) }
+    }
+
+    private fun alignExpandedPanelOnScreen() {
+        val view = edgePillView ?: return
+        val params = edgePillParams ?: return
+        val (screenW, screenH) = resolveScreenSize()
+        val viewW = if (view.width > 0) view.width else dpToPx(308)
+        val viewH = if (view.height > 0) view.height else dpToPx(320)
+        val margin = dpToPx(12)
+        val topPad = dpToPx(36)
+        val bottomPad = dpToPx(24)
+
+        val maxX = (screenW - viewW - margin).coerceAtLeast(margin)
+        val targetX = if (latestSettings.edgePillSide == EdgeSide.RIGHT) maxX else margin
+        val maxY = (screenH - viewH - bottomPad).coerceAtLeast(topPad)
+        val desiredY = rememberedCollapsedY ?: params.y
+
+        params.x = targetX.coerceIn(0, (screenW - viewW).coerceAtLeast(0))
+        params.y = desiredY.coerceIn(topPad, maxY)
+        runCatching { windowManager.updateViewLayout(view, params) }
+    }
+
+    private fun attachOrShowCanvasWindow() {
+        val existing = annotationOverlayView
+        val existingParams = annotationParams
+        if (existing != null && existingParams != null) {
+            existing.cancelQuickExit()
+            existingParams.flags = existingParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            runCatching { windowManager.updateViewLayout(existing, existingParams) }
+            return
+        }
+
+        val canvasView = AnnotationOverlayView(this).apply {
+            updateSettings(latestSettings)
+            setActiveTool(sessionCoordinator.state.value.activeTool)
+            setPinnedMode(sessionCoordinator.state.value.pinnedMode)
+            onExitRequested = {
+                sessionCoordinator.exitAnnotateMode()
+            }
+            onPinModeToggled = { pinned ->
+                sessionCoordinator.setPinnedMode(pinned)
+                serviceScope.launch(Dispatchers.IO) {
+                    dependencies.settingsRepository.update { it.copy(pinModeEnabled = pinned) }
+                }
+            }
+            onToolSelected = { tool ->
+                sessionCoordinator.selectTool(tool)
+            }
+            onShapeCommitted = { shape, _ ->
+                if (latestSettings.gestureSnapSfxEnabled && shape !is RecognizedShape.FreehandStroke) {
+                    val style = if (latestSettings.popSfxStyle != SfxStyle.OFF) {
+                        latestSettings.popSfxStyle
+                    } else {
+                        SfxStyle.CRISP_POP
+                    }
+                    dependencies.audioCaptureCoordinator.triggerSfx(
+                        style = style,
+                        volume = latestSettings.popSfxVolume,
+                        playLocally = true,
+                        mixIntoRecording = latestSettings.includeAppSfxInRecording
+                    )
+                }
+            }
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT
+        )
+
+        val added = runCatching { windowManager.addView(canvasView, params) }.isSuccess
+        if (added) {
+            annotationOverlayView = canvasView
+            annotationParams = params
+        }
+    }
+
+    private fun detachCanvasAfterQuickExitFade() {
+        val view = annotationOverlayView ?: return
+        val params = annotationParams
+        if (params != null) {
+            // Immediately stop intercepting touches so Android 12+ underlying apps respond right away.
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            runCatching { windowManager.updateViewLayout(view, params) }
+        }
+        view.beginQuickExitFade {
+            if (annotationOverlayView === view && !sessionCoordinator.state.value.canvasWindowAttached) {
+                detachCanvasWindowImmediate()
+            }
+        }
+    }
+
+    private fun detachCanvasWindowImmediate() {
+        val view = annotationOverlayView ?: return
+        annotationOverlayView = null
+        annotationParams = null
+        try {
+            windowManager.removeViewImmediate(view)
+        } catch (_: Throwable) {
+            runCatching { windowManager.removeView(view) }
+        }
+    }
+
+    private fun launchLiveWriter() {
+        val state = sessionCoordinator.state.value
+        val activeDeck = latestDecks.firstOrNull { it.deckId == selectedDeckId } ?: latestDecks.firstOrNull()
+        // Open Live Writer BEFORE closing Quick Bar / Deck Drawer so auto-pause holds seamlessly.
+        sessionCoordinator.openLiveWriter(latestSettings)
+        if (state.quickBarOpen) sessionCoordinator.closeQuickBar()
+        if (state.deckDrawerOpen) sessionCoordinator.closeDeckDrawer()
+
+        val intent = LiveWriterActivity.createIntent(
+            context = this,
+            currentDeckId = activeDeck?.deckId,
+            currentDeckTitle = activeDeck?.title,
+            autoPauseWhileTyping = latestSettings.autoPauseWhileTyping
+        )
+        runCatching { startActivity(intent) }
+    }
+
+    private fun persistCardToDeck(deckId: String, card: CalloutCard) {
+        serviceScope.launch(NonCancellable + Dispatchers.IO) {
+            runCatching {
+                val existing = dependencies.deckRepository.decks.value.firstOrNull { it.deckId == deckId }
+                if (existing != null) {
+                    dependencies.deckRepository.appendCard(deckId, card)
+                } else if (deckId == QUICK_NOTES_DECK_ID) {
+                    dependencies.deckRepository.saveDeck(
+                        CalloutDeck(
+                            deckId = QUICK_NOTES_DECK_ID,
+                            title = "Quick Notes",
+                            updatedAt = Instant.now().toString(),
+                            cards = listOf(card)
+                        )
+                    )
+                } else {
+                    val fallback = dependencies.deckRepository.decks.value.firstOrNull()
+                    if (fallback != null) {
+                        dependencies.deckRepository.appendCard(fallback.deckId, card)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun schedulePopAfterUiResume(card: CalloutCard, delayMs: Long) {
+        cancelPendingPop()
+        if (delayMs <= 0L) {
+            popCalloutCard(card)
+        } else {
+            val runnable = Runnable {
+                pendingPopRunnable = null
+                if (_isRunning.value) {
+                    popCalloutCard(card)
+                }
+            }
+            pendingPopRunnable = runnable
+            mainHandler.postDelayed(runnable, delayMs)
+        }
+    }
+
+    private fun cancelPendingPop() {
+        pendingPopRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingPopRunnable = null
+    }
+
+    private fun popCalloutCard(card: CalloutCard) {
+        val clamped = latestSettings.clamped()
+        val position = if (card.position.isNotBlank()) card.cardPosition else clamped.defaultCardPosition
+        val gravity = when (position) {
+            CardPosition.TOP -> Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            CardPosition.CENTER -> Gravity.CENTER
+            CardPosition.BOTTOM -> Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        }
+        val yOffset = when (position) {
+            CardPosition.TOP -> dpToPx(56)
+            CardPosition.CENTER -> 0
+            CardPosition.BOTTOM -> dpToPx(72)
+        }
+        val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+        val flags = if (clamped.calloutManualDismiss) {
+            baseFlags
+        } else {
+            baseFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+
+        val existing = popUpCalloutView
+        val existingParams = popUpCalloutParams
+        if (existing != null && existingParams != null) {
+            existingParams.gravity = gravity
+            existingParams.y = yOffset
+            existingParams.flags = flags
+            runCatching { windowManager.updateViewLayout(existing, existingParams) }
+            existing.showCard(card, clamped)
+        } else {
+            val view = PopUpCalloutView(this).apply {
+                onDismissed = { detachPopUpCalloutImmediate() }
+            }
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                flags,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                this.gravity = gravity
+                this.y = yOffset
+            }
+            val added = runCatching { windowManager.addView(view, params) }.isSuccess
+            if (!added) return
+            popUpCalloutView = view
+            popUpCalloutParams = params
+            view.showCard(card, clamped)
+        }
+
+        dependencies.audioCaptureCoordinator.triggerSfx(
+            style = clamped.popSfxStyle,
+            volume = clamped.popSfxVolume,
+            playLocally = true,
+            mixIntoRecording = clamped.includeAppSfxInRecording
+        )
+    }
+
+    private fun detachPopUpCalloutImmediate() {
+        val view = popUpCalloutView ?: return
+        popUpCalloutView = null
+        popUpCalloutParams = null
+        view.dismissImmediate()
+        try {
+            windowManager.removeViewImmediate(view)
+        } catch (_: Throwable) {
+            runCatching { windowManager.removeView(view) }
+        }
+    }
+
+    private fun updateCameraSetting(transform: (AppSettings) -> AppSettings) {
+        serviceScope.launch(Dispatchers.IO) {
+            dependencies.settingsRepository.update(transform)
+        }
+    }
+
+    private fun shutdownOverlayAndStopSelf() {
+        val currentState = sessionCoordinator.state.value
+        if (currentState.autoPausedByUi &&
+            !currentState.manualPaused &&
+            RecordingService.state.value == RecordingState.PAUSED
+        ) {
+            runCatching { startService(RecordingService.resumeIntent(this)) }
+        }
+        sessionCoordinator.onCloseOverlayRequested()
+        cancelPendingPop()
+        detachAllWindows()
+        runCatching { cameraOverlayController.disable() }
+        _isRunning.value = false
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun detachAllWindows() {
+        detachCanvasWindowImmediate()
+        detachPopUpCalloutImmediate()
+        val pill = edgePillView
+        edgePillView = null
+        edgePillParams = null
+        if (pill != null) {
+            try {
+                windowManager.removeViewImmediate(pill)
+            } catch (_: Throwable) {
+                runCatching { windowManager.removeView(pill) }
+            }
+        }
+    }
+
+    private fun createFallbackDependencies(): OverlayDependencies {
+        val audioCoordinator = AudioCaptureCoordinator()
+        if (RecordingService.audioCoordinatorProvider == null) {
+            RecordingService.audioCoordinatorProvider = { audioCoordinator }
+            installedFallbackAudioProvider = true
+        }
+        return OverlayDependencies(
+            settingsRepository = SettingsRepository.createForContext(applicationContext),
+            deckRepository = DeckRepository(File(filesDir, "decks")),
+            audioCaptureCoordinator = audioCoordinator
+        )
+    }
+
+    private fun startForegroundSpecialUse() {
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID_OVERLAY,
+            buildOverlayNotification(sessionCoordinator.state.value),
+            fgsType
+        )
+    }
+
+    private fun ensureNotificationChannel() {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val channel = NotificationChannel(
+            CHANNEL_OVERLAY,
+            "Presenter Overlay",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Persistent floating controls, annotations, and callout cards"
+            setShowBadge(false)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun updateOverlayNotification(uiState: OverlayUiState) {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        runCatching {
+            manager.notify(NOTIFICATION_ID_OVERLAY, buildOverlayNotification(uiState))
+        }
+    }
+
+    private fun buildOverlayNotification(uiState: OverlayUiState): Notification {
+        val subtitle = when {
+            uiState.annotateMode -> "Annotate Mode active — tap pill or Done to exit"
+            uiState.recordingState == RecordingState.RECORDING -> "Recording active — Edge Pill ready"
+            uiState.recordingState == RecordingState.PAUSED -> "Recording paused — Edge Pill ready"
+            else -> "Floating Edge Pill ready over any app"
+        }
+        val annotateLabel = if (uiState.annotateMode) "Exit Draw" else "Annotate"
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_OVERLAY)
+            .setSmallIcon(android.R.drawable.ic_menu_edit)
+            .setContentTitle("PresenterCast Overlay")
+            .setContentText(subtitle)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .addAction(
+                android.R.drawable.ic_menu_edit,
+                annotateLabel,
+                servicePendingIntent(REQ_TOGGLE_ANNOTATE, toggleAnnotateIntent(this))
+            )
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Close Overlay",
+                servicePendingIntent(REQ_CLOSE_OVERLAY, stopIntent(this))
+            )
+
+        packageManager.getLaunchIntentForPackage(packageName)?.let { launchIntent ->
+            val contentPi = PendingIntent.getActivity(
+                this,
+                REQ_OPEN_APP,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.setContentIntent(contentPi)
+        }
+
+        return builder.build()
+    }
+
+    private fun servicePendingIntent(requestCode: Int, intent: Intent): PendingIntent =
+        PendingIntent.getService(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+    private fun resolveScreenSize(): Pair<Int, Int> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            if (bounds.width() > 0 && bounds.height() > 0) {
+                return bounds.width() to bounds.height()
+            }
+        }
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay?.getRealMetrics(metrics)
+        if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+            return metrics.widthPixels to metrics.heightPixels
+        }
+        val resMetrics = resources.displayMetrics
+        return resMetrics.widthPixels.coerceAtLeast(720) to resMetrics.heightPixels.coerceAtLeast(1280)
+    }
+
+    private fun dpToPx(dp: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp.toFloat(), resources.displayMetrics).roundToInt()
+
+    companion object {
+        internal const val QUICK_NOTES_DECK_ID = "quick-notes"
+
+        private const val ACTION_START = "com.presentercast.overlay.action.START"
+        private const val ACTION_STOP = "com.presentercast.overlay.action.STOP"
+        private const val ACTION_TOGGLE_ANNOTATE = "com.presentercast.overlay.action.TOGGLE_ANNOTATE"
+        private const val ACTION_POP_LIVE_CALLOUT = "com.presentercast.overlay.action.POP_LIVE_CALLOUT"
+        private const val ACTION_LIVE_WRITER_CLOSED = "com.presentercast.overlay.action.LIVE_WRITER_CLOSED"
+
+        private const val EXTRA_CALLOUT_TEXT = "extra_callout_text"
+        private const val EXTRA_SAVE_TO_DECK_ID = "extra_save_to_deck_id"
+
+        private const val CHANNEL_OVERLAY = "presentercast_overlay_active"
+        private const val NOTIFICATION_ID_OVERLAY = 2000
+
+        private const val REQ_TOGGLE_ANNOTATE = 201
+        private const val REQ_CLOSE_OVERLAY = 202
+        private const val REQ_OPEN_APP = 203
+
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        @Volatile
+        var coordinatorProvider: (() -> OverlayDependencies)? = null
+
+        fun startIntent(context: Context): Intent =
+            Intent(context, PresenterOverlayService::class.java).apply {
+                action = ACTION_START
+            }
+
+        fun stopIntent(context: Context): Intent =
+            Intent(context, PresenterOverlayService::class.java).apply {
+                action = ACTION_STOP
+            }
+
+        fun popLiveCalloutIntent(context: Context, text: String, saveToDeckId: String?): Intent =
+            Intent(context, PresenterOverlayService::class.java).apply {
+                action = ACTION_POP_LIVE_CALLOUT
+                putExtra(EXTRA_CALLOUT_TEXT, text)
+                putExtra(EXTRA_SAVE_TO_DECK_ID, saveToDeckId)
+            }
+
+        fun liveWriterClosedIntent(context: Context): Intent =
+            Intent(context, PresenterOverlayService::class.java).apply {
+                action = ACTION_LIVE_WRITER_CLOSED
+            }
+
+        private fun toggleAnnotateIntent(context: Context): Intent =
+            Intent(context, PresenterOverlayService::class.java).apply {
+                action = ACTION_TOGGLE_ANNOTATE
+            }
+    }
+}
