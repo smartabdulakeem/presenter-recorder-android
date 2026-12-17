@@ -509,7 +509,7 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { showResetDialog = false },
             title = { Text("Reset Settings?") },
-            text = { Text("Restore all 4 settings sections back to PresenterCast defaults?") },
+            text = { Text("Restore all 4 settings sections back to SmartCast defaults?") },
             confirmButton = {
                 Button(
                     onClick = {

@@ -975,7 +975,7 @@ class PresenterOverlayService : Service() {
                 .onFailure {
                     Toast.makeText(
                         this,
-                        "Grant Camera permission in PresenterCast Home first",
+                        "Grant Camera permission in SmartCast Home first",
                         Toast.LENGTH_SHORT
                     ).show()
                 }
@@ -1131,7 +1131,7 @@ class PresenterOverlayService : Service() {
 
         val builder = NotificationCompat.Builder(this, CHANNEL_OVERLAY)
             .setSmallIcon(android.R.drawable.ic_menu_edit)
-            .setContentTitle("PresenterCast Overlay")
+            .setContentTitle("SmartCast Overlay")
             .setContentText(subtitle)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

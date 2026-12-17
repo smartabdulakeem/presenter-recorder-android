@@ -69,6 +69,6 @@ class MediaStoreVideoTarget(private val context: Context) {
 
     private companion object {
         const val MIME_TYPE_MP4 = "video/mp4"
-        const val OUTPUT_SUBDIR = "PresenterCast"
+        const val OUTPUT_SUBDIR = "SmartCast"
     }
 }

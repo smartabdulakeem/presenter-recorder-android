@@ -363,7 +363,7 @@ class RecordingService : Service() {
 
     private fun createOutputFilename(): String {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        return "PresenterCast_$stamp.mp4"
+        return "SmartCast_$stamp.mp4"
     }
 
     private fun ensureNotificationChannels() {
@@ -373,7 +373,7 @@ class RecordingService : Service() {
             "Screen Recording",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Controls for an active PresenterCast recording take"
+            description = "Controls for an active SmartCast recording take"
             setShowBadge(false)
         }
         val savedChannel = NotificationChannel(
@@ -381,7 +381,7 @@ class RecordingService : Service() {
             "Saved Recordings",
             NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
-            description = "Open or share completed PresenterCast MP4 recordings"
+            description = "Open or share completed SmartCast MP4 recordings"
         }
         manager.createNotificationChannel(activeChannel)
         manager.createNotificationChannel(savedChannel)
@@ -399,7 +399,7 @@ class RecordingService : Service() {
             }
             RecordingState.RECORDING -> "Recording screen"
             RecordingState.PAUSED -> "Recording paused"
-            RecordingState.IDLE -> "PresenterCast Recorder"
+            RecordingState.IDLE -> "SmartCast Recorder"
         }
         val text = when (state) {
             RecordingState.COUNTDOWN -> "Tap Stop to cancel before capture begins"
@@ -473,9 +473,9 @@ class RecordingService : Service() {
         )
 
         val subtitle = if (!displayName.isNullOrBlank()) {
-            "Saved $displayName to Movies/PresenterCast"
+            "Saved $displayName to Movies/SmartCast"
         } else {
-            "Saved MP4 to Movies/PresenterCast"
+            "Saved MP4 to Movies/SmartCast"
         }
 
         val notification = NotificationCompat.Builder(this, CHANNEL_SAVED)

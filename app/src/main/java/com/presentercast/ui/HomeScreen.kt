@@ -195,7 +195,7 @@ private fun HomeHeader(
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = "PresenterCast",
+                text = "SmartCast",
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold
             )
@@ -267,7 +267,7 @@ private fun Android13OnboardingCard(
 
             OnboardingStepRow(
                 stepNumber = "2",
-                instruction = "Tap Enable Overlay → toggle PresenterCast ON",
+                instruction = "Tap Enable Overlay → toggle SmartCast ON",
                 buttonLabel = "Enable Overlay",
                 onClick = onOpenOverlayPermission
             )
@@ -402,7 +402,7 @@ private fun PrimaryOverlayControlCard(
                     val recText = when (recordingState) {
                         RecordingState.COUNTDOWN ->
                             if (countdownRemaining > 0) "Countdown: ${countdownRemaining}s…" else "Preparing recorder…"
-                        RecordingState.RECORDING -> "Recording screen to Movies/PresenterCast"
+                        RecordingState.RECORDING -> "Recording screen to Movies/SmartCast"
                         RecordingState.PAUSED -> "Recording paused (resume from Edge Pill)"
                         RecordingState.IDLE -> ""
                     }
@@ -558,10 +558,10 @@ private fun LastSavedRecordingCard(
     onShare: () -> Unit
 ) {
     val context = LocalContext.current
-    var displayName by remember(uri) { mutableStateOf("PresenterCast MP4") }
+    var displayName by remember(uri) { mutableStateOf("SmartCast MP4") }
 
     LaunchedEffect(uri) {
-        displayName = queryDisplayName(context, uri) ?: "PresenterCast MP4"
+        displayName = queryDisplayName(context, uri) ?: "SmartCast MP4"
     }
 
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
@@ -582,7 +582,7 @@ private fun LastSavedRecordingCard(
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = "Saved in Movies/PresenterCast",
+                text = "Saved in Movies/SmartCast",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

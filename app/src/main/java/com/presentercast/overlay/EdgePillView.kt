@@ -142,7 +142,7 @@ class EdgePillView @JvmOverloads constructor(
             gravity = Gravity.CENTER_VERTICAL
         }
         val titleView = TextView(context).apply {
-            text = "PresenterCast"
+            text = "SmartCast"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -531,7 +531,7 @@ class EdgePillView @JvmOverloads constructor(
 
         if (currentDecks.isEmpty()) {
             val emptyView = TextView(context).apply {
-                text = "No saved note decks yet.\nCreate decks in PresenterCast or tap + Live above."
+                text = "No saved note decks yet.\nCreate decks in SmartCast or tap + Live above."
                 setTextColor(0xFFCBD5E1.toInt())
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 setPadding(dpToPx(8), dpToPx(16), dpToPx(8), dpToPx(16))

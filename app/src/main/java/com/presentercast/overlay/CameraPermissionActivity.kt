@@ -33,7 +33,7 @@ class CameraPermissionActivity : ComponentActivity() {
         } else {
             Toast.makeText(
                 this,
-                "Camera permission denied — enable it in PresenterCast Home or App Info",
+                "Camera permission denied — enable it in SmartCast Home or App Info",
                 Toast.LENGTH_SHORT
             ).show()
         }
