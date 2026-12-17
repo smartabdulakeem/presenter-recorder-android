@@ -936,6 +936,14 @@ private fun CardTheme.previewPalette(): CardPreviewPalette = when (this) {
         badgeText = Color.White,
         cornerDp = 22
     )
+    CardTheme.TAJWEED_GOLD -> CardPreviewPalette(
+        bgColor = Color(0xF21B150C),
+        strokeColor = Color(0xFFD4AF37),
+        textColor = Color(0xFFFFF8E7),
+        badgeBg = Color(0x33D4AF37),
+        badgeText = Color(0xFFFDE68A),
+        cornerDp = 14
+    )
 }
 
 internal fun CardPosition.displayLabel(): String = when (this) {
@@ -948,6 +956,7 @@ internal fun CardTheme.displayLabel(): String = when (this) {
     CardTheme.DARK_GLASS -> "Dark Glass"
     CardTheme.LIGHT_CARD -> "Light Card"
     CardTheme.ACCENT_PILL -> "Accent Pill"
+    CardTheme.TAJWEED_GOLD -> "Tajweed Gold"
 }
 
 private fun formatIsoTimestamp(iso: String): String {

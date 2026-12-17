@@ -1,8 +1,10 @@
 package com.presentercast.decks
 
+import com.presentercast.settings.CalloutAnimation
 import com.presentercast.settings.CardPosition
 import com.presentercast.settings.CardTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -178,5 +180,64 @@ class DeckJsonCodecTest {
         assertEquals(1.0f, decoded.deck.cards[0].holdSeconds!!, 0.001f)
         assertEquals(60.0f, decoded.deck.cards[1].holdSeconds!!, 0.001f)
         assertNull(decoded.deck.cards[2].holdSeconds)
+    }
+
+    @Test
+    fun v1DeckJsonDecodesWithV11AnimationDefaultsAndRoundTripsTajweedGoldAndFocusPart() {
+        val v1Json = """
+            {
+              "schemaVersion": 1,
+              "deckId": "v1-legacy-deck",
+              "title": "Legacy V1 Deck",
+              "updatedAt": "2026-10-01T12:00:00Z",
+              "cards": [
+                {
+                  "id": "legacy-1",
+                  "text": "Legacy card without animation fields",
+                  "position": "bottom",
+                  "theme": "dark_glass"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val legacyResult = DeckJsonCodec.decode(v1Json)
+        assertTrue("Expected Ok but got $legacyResult", legacyResult is DeckDecodeResult.Ok)
+        val legacyCard = (legacyResult as DeckDecodeResult.Ok).deck.cards.single()
+        assertEquals("pop", legacyCard.animation)
+        assertEquals(CalloutAnimation.POP, legacyCard.calloutAnimation)
+        assertFalse(legacyCard.loopAnimation)
+
+        val v11Card = CalloutCard(
+            id = "tajweed-1",
+            text = "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ",
+            loopAnimation = true
+        )
+            .withTheme(CardTheme.TAJWEED_GOLD)
+            .withAnimation(CalloutAnimation.FOCUS_PART)
+
+        assertEquals("tajweed_gold", v11Card.theme)
+        assertEquals("focus_part", v11Card.animation)
+        assertEquals(CardTheme.TAJWEED_GOLD, v11Card.cardTheme)
+        assertEquals(CalloutAnimation.FOCUS_PART, v11Card.calloutAnimation)
+
+        val v11Deck = CalloutDeck(
+            schemaVersion = 1,
+            deckId = "v11-tajweed-deck",
+            title = "Tajweed Gold Deck",
+            updatedAt = "2026-12-17T00:00:00Z",
+            cards = listOf(v11Card)
+        )
+        val encoded = DeckJsonCodec.encode(v11Deck)
+        assertTrue(encoded.contains("\"tajweed_gold\""))
+        assertTrue(encoded.contains("\"focus_part\""))
+
+        val decodedResult = DeckJsonCodec.decode(encoded)
+        assertTrue("Expected Ok but got $decodedResult", decodedResult is DeckDecodeResult.Ok)
+        val roundTripped = (decodedResult as DeckDecodeResult.Ok).deck
+        assertEquals(v11Deck, roundTripped)
+        assertEquals(CardTheme.TAJWEED_GOLD, roundTripped.cards.single().cardTheme)
+        assertEquals(CalloutAnimation.FOCUS_PART, roundTripped.cards.single().calloutAnimation)
+        assertTrue(roundTripped.cards.single().loopAnimation)
     }
 }

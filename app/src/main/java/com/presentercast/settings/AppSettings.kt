@@ -7,7 +7,24 @@ import kotlinx.serialization.Serializable
 enum class TrailFeel { OFF, SUBTLE, SILKY }
 
 @Serializable
-enum class CardTheme { DARK_GLASS, LIGHT_CARD, ACCENT_PILL }
+enum class CardTheme { DARK_GLASS, LIGHT_CARD, ACCENT_PILL, TAJWEED_GOLD }
+
+@Serializable
+enum class ArabicFontStyle { AMIRI_QURAN, AMIRI_BOLD, SCHEHERAZADE_NEW, SYSTEM_DEFAULT }
+
+@Serializable
+enum class CalloutAnimation {
+    POP,
+    TYPEWRITER,
+    WORD_SPOTLIGHT,
+    PULSE_LOOP,
+    FLOAT_BOUNCE,
+    KINETIC_DROP,
+    FOCUS_PART
+}
+
+@Serializable
+enum class CameraLayoutMode { BUBBLE, HALF_TOP, HALF_BOTTOM, CORNER_LARGE }
 
 @Serializable
 enum class CardPosition { TOP, CENTER, BOTTOM }
@@ -95,7 +112,17 @@ data class AppSettings(
     val includeAppSfxInRecording: Boolean = true,
     val edgePillOpacity: Float = 0.65f,
     val edgePillSide: EdgeSide = EdgeSide.RIGHT,
-    val countdownSeconds: Int = 3
+    val countdownSeconds: Int = 3,
+
+    // 5. SmartCast v1.1 Styling, Animations, Camera Split, Security & Pro
+    val arabicFontStyle: ArabicFontStyle = ArabicFontStyle.AMIRI_QURAN,
+    val defaultCalloutAnimation: CalloutAnimation = CalloutAnimation.POP,
+    val calloutLoopAnimation: Boolean = false,
+    val cameraLayoutMode: CameraLayoutMode = CameraLayoutMode.BUBBLE,
+    val cameraSplitFraction: Float = 0.45f,
+    val termsAcceptedVersion: Int = 0,
+    val appLockEnabled: Boolean = false,
+    val proLicenseKey: String = ""
 ) {
     /**
      * Returns a copy whose numeric and discrete fields are clamped or snapped to valid spec bounds.
@@ -109,7 +136,9 @@ data class AppSettings(
         cameraFpsCap = snapToNearest(cameraFpsCap, ALLOWED_CAMERA_FPS),
         videoFps = snapToNearest(videoFps, ALLOWED_VIDEO_FPS),
         edgePillOpacity = edgePillOpacity.clampFinite(0.2f, 1.0f, 0.65f),
-        countdownSeconds = snapToNearest(countdownSeconds, ALLOWED_COUNTDOWN_SECONDS)
+        countdownSeconds = snapToNearest(countdownSeconds, ALLOWED_COUNTDOWN_SECONDS),
+        cameraSplitFraction = cameraSplitFraction.clampFinite(0.30f, 0.65f, 0.45f),
+        termsAcceptedVersion = termsAcceptedVersion.coerceAtLeast(0)
     )
 
     companion object {

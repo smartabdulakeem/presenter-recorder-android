@@ -282,6 +282,16 @@ class PopUpCalloutView @JvmOverloads constructor(
                 hintColor = 0xFFE2E8F0.toInt()
                 cornerDp = 28f
             }
+
+            CardTheme.TAJWEED_GOLD -> {
+                bgColor = 0xF21B150C.toInt()
+                strokeColor = 0xFFD4AF37.toInt()
+                textColor = 0xFFFFF8E7.toInt()
+                badgeBg = 0x33D4AF37
+                badgeText = 0xFFFDE68A.toInt()
+                hintColor = 0xFFD6C39A.toInt()
+                cornerDp = 18f
+            }
         }
 
         cardContainer.background = GradientDrawable().apply {
