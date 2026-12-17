@@ -38,11 +38,13 @@ import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.imagesegmenter.ImageSegmenter
 import com.presentercast.overlay.OverlayWindowBounds
 import com.presentercast.settings.AppSettings
+import com.presentercast.settings.CameraLayoutMode
 import com.presentercast.settings.CameraResolution
 import java.nio.ByteOrder
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -339,6 +341,10 @@ class CameraOverlayController(
     val isEnabled: StateFlow<Boolean> = _isEnabled.asStateFlow()
 
     var onCameraError: ((String) -> Unit)? = null
+    var onSplitFractionChanged: ((Float) -> Unit)? = null
+    var onSplitDragFinished: ((Float) -> Unit)? = null
+    var onLayoutModeToggled: ((CameraLayoutMode) -> Unit)? = null
+    var onWindowZOrderChanged: (() -> Unit)? = null
 
     private val pipeline = SegmentationPipeline(
         gpuFactory = { MediaPipeMaskSegmenter(appContext, MediaPipeMaskSegmenter.DEFAULT_MODEL_ASSET_PATH, useGpu = true) },
@@ -354,6 +360,11 @@ class CameraOverlayController(
     private var layoutParams: WindowManager.LayoutParams? = null
     private var rememberedX: Int? = null
     private var rememberedY: Int? = null
+    private var rememberedCornerX: Int? = null
+    private var rememberedCornerY: Int? = null
+    private var lastReactionLayout: CameraLayoutMode = CameraLayoutMode.HALF_TOP
+    private var lastAppliedLayoutMode: CameraLayoutMode = CameraLayoutMode.BUBBLE
+    private var isSplitDragging: Boolean = false
 
     private var lifecycleOwner: ServiceLifecycleOwner? = null
     private var cameraProvider: ProcessCameraProvider? = null
@@ -394,13 +405,23 @@ class CameraOverlayController(
                     previous.exposureCompensation
                 } else {
                     0
-                }
+                },
+                splitFraction = if (isSplitDragging) previous.splitFraction else base.splitFraction
             )
+            if (merged.layoutMode != CameraLayoutMode.BUBBLE) {
+                lastReactionLayout = merged.layoutMode
+            }
             currentState = merged
             if (!_isEnabled.value) return@runOnMain
 
             pipeline.setBackgroundMode(merged.backgroundMode)
             overlayView?.updateState(merged)
+
+            val layoutChanged = merged.layoutMode != previous.layoutMode ||
+                (!isSplitDragging && abs(merged.splitFraction - previous.splitFraction) > 0.0001f)
+            if (layoutChanged) {
+                applyLayoutForCurrentState()
+            }
 
             val needsRebind = merged.useFrontCamera != previous.useFrontCamera ||
                 merged.resolution != previous.resolution ||
@@ -443,8 +464,18 @@ class CameraOverlayController(
         runOnMain {
             if (!_isEnabled.value) return@runOnMain
             val view = overlayView ?: return@runOnMain
-            clampWindowPositionToScreen()
-            view.post { clampWindowPositionToScreen() }
+            if (currentState.layoutMode != CameraLayoutMode.BUBBLE) {
+                applyLayoutForCurrentState()
+                view.post {
+                    if (_isEnabled.value && overlayView === view) {
+                        applyLayoutForCurrentState()
+                        onWindowZOrderChanged?.invoke()
+                    }
+                }
+            } else {
+                clampWindowPositionToScreen()
+                view.post { clampWindowPositionToScreen() }
+            }
         }
     }
 
@@ -462,6 +493,8 @@ class CameraOverlayController(
             val reAdded = runCatching { windowManager.addView(view, params) }.isSuccess
             if (!reAdded) {
                 disable()
+            } else {
+                onWindowZOrderChanged?.invoke()
             }
         }
     }
@@ -501,13 +534,22 @@ class CameraOverlayController(
         if (overlayView != null) {
             // Already active: update state, voice collector, and camera binding if needed.
             val prev = currentState
-            currentState = nextState.copy(
+            val merged = nextState.copy(
                 customScale = prev.customScale,
                 zoomRatio = prev.zoomRatio,
                 exposureCompensation = prev.exposureCompensation
             )
+            if (merged.layoutMode != CameraLayoutMode.BUBBLE) {
+                lastReactionLayout = merged.layoutMode
+            }
+            currentState = merged
             pipeline.setBackgroundMode(currentState.backgroundMode)
             overlayView?.updateState(currentState)
+            if (currentState.layoutMode != prev.layoutMode ||
+                abs(currentState.splitFraction - prev.splitFraction) > 0.0001f
+            ) {
+                applyLayoutForCurrentState()
+            }
             restartVoiceCollector(voiceLevel)
             if (cameraProvider == null) {
                 requestCameraProviderAndBind(gen)
@@ -517,9 +559,13 @@ class CameraOverlayController(
             ) {
                 bindCameraIfReady(gen)
             }
+            onWindowZOrderChanged?.invoke()
             return
         }
 
+        if (nextState.layoutMode != CameraLayoutMode.BUBBLE) {
+            lastReactionLayout = nextState.layoutMode
+        }
         currentState = nextState
         pipeline.setBackgroundMode(nextState.backgroundMode)
 
@@ -530,10 +576,14 @@ class CameraOverlayController(
                 currentState = currentState.copy(customScale = scale)
                 post { clampWindowPositionToScreen() }
             }
+            onSplitDragBy = { dyPx -> handleSplitDragBy(dyPx) }
+            onSplitDragFinished = {
+                isSplitDragging = false
+                this@CameraOverlayController.onSplitDragFinished?.invoke(currentState.splitFraction)
+            }
+            onExpandShrinkTapped = { handleExpandShrinkTapped() }
         }
         val (screenW, screenH) = resolveScreenSize()
-        val initialX = rememberedX ?: dpToPx(16)
-        val initialY = rememberedY ?: (screenH - dpToPx(240)).coerceAtLeast(dpToPx(48))
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -544,9 +594,15 @@ class CameraOverlayController(
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = initialX.coerceIn(0, (screenW - dpToPx(64)).coerceAtLeast(0))
-            y = initialY.coerceIn(0, (screenH - dpToPx(64)).coerceAtLeast(0))
         }
+        configureLayoutParamsForState(
+            view = view,
+            params = params,
+            state = nextState,
+            screenW = screenW,
+            screenH = screenH,
+            restoreBubblePosition = true
+        )
 
         try {
             windowManager.addView(view, params)
@@ -562,6 +618,8 @@ class CameraOverlayController(
 
         overlayView = view
         layoutParams = params
+        lastAppliedLayoutMode = nextState.layoutMode
+        onWindowZOrderChanged?.invoke()
         restartVoiceCollector(voiceLevel)
 
         val owner = ServiceLifecycleOwner().also { it.start() }
@@ -615,6 +673,8 @@ class CameraOverlayController(
         val view = overlayView
         overlayView = null
         layoutParams = null
+        isSplitDragging = false
+        lastAppliedLayoutMode = CameraLayoutMode.BUBBLE
         if (view != null) {
             view.clearFrame()
             try {
@@ -890,25 +950,139 @@ class CameraOverlayController(
         }
     }
 
-    private fun shiftWindowPosition(dx: Int, dy: Int) {
+    private fun handleSplitDragBy(dyPx: Int) {
+        val mode = currentState.layoutMode
+        if (mode != CameraLayoutMode.HALF_TOP && mode != CameraLayoutMode.HALF_BOTTOM) return
+        isSplitDragging = true
+        val (_, screenH) = resolveScreenSize()
+        val nextFraction = CameraLayoutGeometry.adjustSplitFractionByDrag(
+            mode = mode,
+            currentFraction = currentState.splitFraction,
+            dyPx = dyPx,
+            screenH = screenH
+        )
+        if (abs(nextFraction - currentState.splitFraction) > 0.0001f) {
+            currentState = currentState.copy(splitFraction = nextFraction)
+            overlayView?.updateState(currentState)
+            applyLayoutForCurrentState()
+            onSplitFractionChanged?.invoke(nextFraction)
+        }
+    }
+
+    private fun handleExpandShrinkTapped() {
+        val targetMode = CameraLayoutGeometry.nextToggleLayout(
+            current = currentState.layoutMode,
+            lastReactionLayout = lastReactionLayout
+        )
+        val callback = onLayoutModeToggled
+        if (callback != null) {
+            callback(targetMode)
+        } else {
+            if (targetMode != CameraLayoutMode.BUBBLE) {
+                lastReactionLayout = targetMode
+            }
+            currentState = currentState.copy(layoutMode = targetMode)
+            overlayView?.updateState(currentState)
+            applyLayoutForCurrentState()
+        }
+    }
+
+    private fun applyLayoutForCurrentState() {
         val view = overlayView ?: return
         val params = layoutParams ?: return
         val (screenW, screenH) = resolveScreenSize()
-        val viewW = if (view.width > 0) view.width else view.measuredWidth
-        val viewH = if (view.height > 0) view.height else view.measuredHeight
+        val mode = currentState.layoutMode
+        configureLayoutParamsForState(
+            view = view,
+            params = params,
+            state = currentState,
+            screenW = screenW,
+            screenH = screenH,
+            restoreBubblePosition = lastAppliedLayoutMode != CameraLayoutMode.BUBBLE
+        )
+        lastAppliedLayoutMode = mode
+        runCatching { windowManager.updateViewLayout(view, params) }
+        if (mode == CameraLayoutMode.BUBBLE) {
+            clampWindowPositionToScreen()
+            view.post { clampWindowPositionToScreen() }
+        }
+    }
+
+    private fun configureLayoutParamsForState(
+        view: CameraBubbleOverlayView,
+        params: WindowManager.LayoutParams,
+        state: CameraBubbleState,
+        screenW: Int,
+        screenH: Int,
+        restoreBubblePosition: Boolean
+    ) {
+        val density = appContext.resources.displayMetrics.density
+        val mode = state.layoutMode
+        if (mode == CameraLayoutMode.BUBBLE) {
+            view.setExplicitDimensions(0, 0)
+            params.width = WindowManager.LayoutParams.WRAP_CONTENT
+            params.height = WindowManager.LayoutParams.WRAP_CONTENT
+            if (restoreBubblePosition) {
+                params.x = (rememberedX ?: dpToPx(16)).coerceIn(0, (screenW - dpToPx(64)).coerceAtLeast(0))
+                params.y = (rememberedY ?: (screenH - dpToPx(240)).coerceAtLeast(dpToPx(48)))
+                    .coerceIn(0, (screenH - dpToPx(64)).coerceAtLeast(0))
+            }
+        } else {
+            lastReactionLayout = mode
+            val rect = CameraLayoutGeometry.computeRect(
+                mode = mode,
+                splitFraction = state.splitFraction,
+                screenW = screenW,
+                screenH = screenH,
+                density = density
+            ) ?: return
+            view.setExplicitDimensions(rect.width, rect.height)
+            params.width = rect.width
+            params.height = rect.height
+            if (mode == CameraLayoutMode.CORNER_LARGE) {
+                val targetX = rememberedCornerX ?: rect.x
+                val targetY = rememberedCornerY ?: rect.y
+                params.x = targetX.coerceIn(0, (screenW - rect.width).coerceAtLeast(0))
+                params.y = targetY.coerceIn(0, (screenH - rect.height).coerceAtLeast(0))
+                rememberedCornerX = params.x
+                rememberedCornerY = params.y
+            } else {
+                params.x = rect.x
+                params.y = rect.y
+            }
+        }
+    }
+
+    private fun shiftWindowPosition(dx: Int, dy: Int) {
+        val mode = currentState.layoutMode
+        if (mode == CameraLayoutMode.HALF_TOP || mode == CameraLayoutMode.HALF_BOTTOM) return
+        val view = overlayView ?: return
+        val params = layoutParams ?: return
+        val (screenW, screenH) = resolveScreenSize()
+        val viewW = if (params.width > 0) params.width else if (view.width > 0) view.width else view.measuredWidth
+        val viewH = if (params.height > 0) params.height else if (view.height > 0) view.height else view.measuredHeight
         val maxX = (screenW - viewW).coerceAtLeast(0)
         val maxY = (screenH - viewH).coerceAtLeast(0)
 
         params.x = (params.x + dx).coerceIn(0, maxX)
         params.y = (params.y + dy).coerceIn(0, maxY)
-        rememberedX = params.x
-        rememberedY = params.y
+        if (mode == CameraLayoutMode.CORNER_LARGE) {
+            rememberedCornerX = params.x
+            rememberedCornerY = params.y
+        } else {
+            rememberedX = params.x
+            rememberedY = params.y
+        }
         runCatching { windowManager.updateViewLayout(view, params) }
     }
 
     private fun clampWindowPositionToScreen() {
         val view = overlayView ?: return
         val params = layoutParams ?: return
+        if (currentState.layoutMode != CameraLayoutMode.BUBBLE) {
+            applyLayoutForCurrentState()
+            return
+        }
         val (screenW, screenH) = resolveScreenSize()
         val viewW = when {
             view.width > 0 -> view.width

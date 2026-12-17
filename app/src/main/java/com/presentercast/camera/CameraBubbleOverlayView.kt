@@ -23,6 +23,7 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewConfiguration
 import com.presentercast.settings.BackgroundMode
+import com.presentercast.settings.CameraLayoutMode
 import com.presentercast.settings.CameraResolution
 import com.presentercast.settings.CameraRingStyle
 import com.presentercast.settings.CameraShape
@@ -32,17 +33,29 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * Hardware-accelerated floating camera bubble supporting clipped shapes (`CIRCLE`, `BOX`,
- * `PORTRAIT_CAPSULE`, `BORDERLESS_CUTOUT`), accent/voice-reactive rings, multilingual BiDi/RTL
- * presenter label pill (`StaticLayout` + `FIRSTSTRONG_LTR`), touch drag, and pinch-to-resize.
+ * Hardware-accelerated floating camera overlay supporting classic floating bubbles (`CIRCLE`,
+ * `BOX`, `PORTRAIT_CAPSULE`, `BORDERLESS_CUTOUT`) as well as Pro Social-Media Reaction layouts
+ * (`HALF_TOP`, `HALF_BOTTOM`, `CORNER_LARGE`) with draggable split-height handle, 1-tap
+ * Expand/Shrink button, accent/voice-reactive rings, and multilingual presenter label pill.
  */
 class CameraBubbleOverlayView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null
 ) : View(context, attrs) {
 
+    private enum class TouchMode {
+        NONE,
+        WINDOW_DRAG,
+        SPLIT_HANDLE,
+        EXPAND_SHRINK_BUTTON,
+        PINCH
+    }
+
     var onDragBy: ((dx: Int, dy: Int) -> Unit)? = null
     var onScaleChanged: ((scale: Float) -> Unit)? = null
+    var onSplitDragBy: ((dyPx: Int) -> Unit)? = null
+    var onSplitDragFinished: (() -> Unit)? = null
+    var onExpandShrinkTapped: (() -> Unit)? = null
 
     private var state: CameraBubbleState = CameraBubbleState(
         shape = CameraShape.CIRCLE,
@@ -60,7 +73,10 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         zoomRatio = 1f,
         exposureCompensation = 0,
         resolution = CameraResolution.P480,
-        fpsCap = 30
+        fpsCap = 30,
+        layoutMode = CameraLayoutMode.BUBBLE,
+        splitFraction = CameraLayoutGeometry.DEFAULT_SPLIT_FRACTION,
+        reactionLayoutUnlocked = false
     )
 
     private val writeLock = Any()
@@ -74,11 +90,16 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
     private var smoothedVoiceLevel: Float = 0f
 
     private val clipPath = Path()
+    private val reactionRingPath = Path()
     private val frameRect = RectF()
     private val ringRect = RectF()
     private val labelPillRect = RectF()
     private val srcRect = Rect()
     private val dstRect = RectF()
+    private val splitHandleTouchRect = RectF()
+    private val splitHandleVisualRect = RectF()
+    private val expandShrinkVisualRect = RectF()
+    private val expandShrinkTouchRect = RectF()
 
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val placeholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -108,6 +129,36 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         textSize = spToPx(12f)
         isFakeBoldText = true
     }
+    private val splitDividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dpToPx(1.5f)
+        color = 0x55FFFFFF
+    }
+    private val splitHandleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dpToPx(1.5f)
+        color = 0x770F172A
+    }
+    private val splitHandleFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xD9FFFFFF.toInt()
+    }
+    private val expandButtonFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xB80F172A.toInt()
+    }
+    private val expandButtonRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dpToPx(1f)
+        color = 0x66FFFFFF
+    }
+    private val expandButtonIconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dpToPx(1.75f)
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.WHITE
+    }
 
     private var cachedGradientColor: Int = 0
     private var cachedGradientCx: Float = -1f
@@ -119,6 +170,8 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
     private var cachedLabelMaxWidth: Int = -1
     private var labelLayout: StaticLayout? = null
 
+    private var explicitWidthPx: Int = 0
+    private var explicitHeightPx: Int = 0
     private var desiredWidthPx: Int = 0
     private var desiredHeightPx: Int = 0
     private var bubbleWidthPx: Float = 0f
@@ -127,6 +180,7 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
     private var topPaddingPx: Float = 0f
 
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private var touchMode: TouchMode = TouchMode.NONE
     private var isPinching = false
     private var isDragging = false
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
@@ -139,12 +193,15 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                if (isReactionMode()) return false
                 isPinching = true
                 isDragging = false
+                touchMode = TouchMode.PINCH
                 return true
             }
 
             override fun onScale(detector: ScaleGestureDetector): Boolean {
+                if (isReactionMode()) return false
                 val factor = detector.scaleFactor
                 if (!factor.isFinite() || factor <= 0f) return false
                 val nextScale = (state.customScale * factor)
@@ -169,8 +226,22 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         recomputeMetricsAndLayout()
     }
 
+    fun setExplicitDimensions(widthPx: Int, heightPx: Int) {
+        val nextW = widthPx.coerceAtLeast(0)
+        val nextH = heightPx.coerceAtLeast(0)
+        if (explicitWidthPx == nextW && explicitHeightPx == nextH) return
+        explicitWidthPx = nextW
+        explicitHeightPx = nextH
+        recomputeMetricsAndLayout()
+    }
+
     fun updateState(newState: CameraBubbleState) {
-        val sizeChanged = newState.shape != state.shape ||
+        val layoutChanged = newState.layoutMode != state.layoutMode ||
+            abs(newState.splitFraction - state.splitFraction) > 0.0001f ||
+            newState.reactionLayoutUnlocked != state.reactionLayoutUnlocked
+
+        val sizeChanged = layoutChanged ||
+            newState.shape != state.shape ||
             newState.sizePreset != state.sizePreset ||
             abs(newState.customScale - state.customScale) > 0.001f ||
             abs(newState.ringWidthDp - state.ringWidthDp) > 0.01f ||
@@ -264,7 +335,12 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        scaleGestureDetector.onTouchEvent(event)
+        if (!isReactionMode() &&
+            touchMode != TouchMode.SPLIT_HANDLE &&
+            touchMode != TouchMode.EXPAND_SHRINK_BUTTON
+        ) {
+            scaleGestureDetector.onTouchEvent(event)
+        }
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -274,28 +350,72 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
                 lastRawX = event.rawX
                 lastRawY = event.rawY
                 isDragging = false
+
+                val localX = event.x
+                val localY = event.y
+                touchMode = when {
+                    shouldShowExpandShrinkButton() && expandShrinkTouchRect.contains(localX, localY) ->
+                        TouchMode.EXPAND_SHRINK_BUTTON
+                    isHalfScreenMode() && splitHandleTouchRect.contains(localX, localY) ->
+                        TouchMode.SPLIT_HANDLE
+                    state.layoutMode == CameraLayoutMode.BUBBLE ||
+                        state.layoutMode == CameraLayoutMode.CORNER_LARGE ->
+                        TouchMode.WINDOW_DRAG
+                    else -> TouchMode.NONE
+                }
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
-                isDragging = false
+                if (touchMode == TouchMode.WINDOW_DRAG) {
+                    isDragging = false
+                }
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (!isPinching && event.pointerCount == 1) {
+                if (isPinching) {
+                    touchMode = TouchMode.PINCH
+                    return true
+                }
+                if (event.pointerCount == 1) {
                     val rawX = event.rawX
                     val rawY = event.rawY
-                    if (!isDragging && hypot(rawX - downRawX, rawY - downRawY) >= touchSlop) {
-                        isDragging = true
-                        lastRawX = rawX
-                        lastRawY = rawY
-                    } else if (isDragging) {
-                        val dx = (rawX - lastRawX).roundToInt()
-                        val dy = (rawY - lastRawY).roundToInt()
-                        if (dx != 0 || dy != 0) {
-                            lastRawX += dx
-                            lastRawY += dy
-                            onDragBy?.invoke(dx, dy)
+                    when (touchMode) {
+                        TouchMode.SPLIT_HANDLE -> {
+                            if (!isDragging && abs(rawY - downRawY) >= touchSlop) {
+                                isDragging = true
+                                lastRawY = rawY
+                            } else if (isDragging) {
+                                val dy = (rawY - lastRawY).roundToInt()
+                                if (dy != 0) {
+                                    lastRawY += dy
+                                    onSplitDragBy?.invoke(dy)
+                                }
+                            }
                         }
+
+                        TouchMode.WINDOW_DRAG -> {
+                            if (!isDragging && hypot(rawX - downRawX, rawY - downRawY) >= touchSlop) {
+                                isDragging = true
+                                lastRawX = rawX
+                                lastRawY = rawY
+                            } else if (isDragging) {
+                                val dx = (rawX - lastRawX).roundToInt()
+                                val dy = (rawY - lastRawY).roundToInt()
+                                if (dx != 0 || dy != 0) {
+                                    lastRawX += dx
+                                    lastRawY += dy
+                                    onDragBy?.invoke(dx, dy)
+                                }
+                            }
+                        }
+
+                        TouchMode.EXPAND_SHRINK_BUTTON -> {
+                            if (hypot(rawX - downRawX, rawY - downRawY) >= touchSlop) {
+                                touchMode = TouchMode.NONE
+                            }
+                        }
+
+                        TouchMode.NONE, TouchMode.PINCH -> Unit
                     }
                 }
             }
@@ -313,21 +433,45 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
                 lastRawY = event.rawY
                 downRawX = event.rawX
                 downRawY = event.rawY
-                isDragging = false
+                if (touchMode != TouchMode.SPLIT_HANDLE) {
+                    isDragging = false
+                }
             }
 
             MotionEvent.ACTION_UP -> {
-                if (!isDragging && !isPinching) {
-                    performClick()
+                when (touchMode) {
+                    TouchMode.EXPAND_SHRINK_BUTTON -> {
+                        onExpandShrinkTapped?.invoke()
+                        performClick()
+                    }
+
+                    TouchMode.SPLIT_HANDLE -> {
+                        if (isDragging) {
+                            onSplitDragFinished?.invoke()
+                        } else {
+                            performClick()
+                        }
+                    }
+
+                    else -> {
+                        if (!isDragging && !isPinching) {
+                            performClick()
+                        }
+                    }
                 }
                 activePointerId = MotionEvent.INVALID_POINTER_ID
                 isDragging = false
+                touchMode = TouchMode.NONE
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                if (touchMode == TouchMode.SPLIT_HANDLE && isDragging) {
+                    onSplitDragFinished?.invoke()
+                }
                 activePointerId = MotionEvent.INVALID_POINTER_ID
                 isDragging = false
                 isPinching = false
+                touchMode = TouchMode.NONE
             }
         }
         return true
@@ -375,10 +519,14 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
                 computeCenterCropSrcRect(bmp.width, bmp.height, frameRect, srcRect)
                 dstRect.set(frameRect)
                 canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
-            } else if (isTrueCutout) {
-                placeholderPaint.color = 0x88111827.toInt()
-                val radius = minOf(frameRect.width(), frameRect.height()) * 0.18f
-                canvas.drawRoundRect(frameRect, radius, radius, placeholderPaint)
+            } else if (isTrueCutout || (isReactionMode() && state.backgroundMode == BackgroundMode.CUTOUT)) {
+                placeholderPaint.color = 0x77111827
+                if (isReactionMode()) {
+                    canvas.drawRect(frameRect, placeholderPaint)
+                } else {
+                    val radius = minOf(frameRect.width(), frameRect.height()) * 0.18f
+                    canvas.drawRoundRect(frameRect, radius, radius, placeholderPaint)
+                }
             }
         }
         canvas.restoreToCount(saveCount)
@@ -390,22 +538,30 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         }
 
         drawPresenterLabelPill(canvas)
+        drawSplitHandleIfNeeded(canvas)
+        drawExpandShrinkButtonIfNeeded(canvas)
     }
 
     private fun drawFrameRing(canvas: Canvas) {
         val style = state.ringStyle
         if (style == CameraRingStyle.NONE) return
+        if (frameRect.width() <= 0f || frameRect.height() <= 0f) return
 
         val baseWidth = dpToPx(state.ringWidthDp)
         val color = state.ringColorArgb
         val halfW = baseWidth * 0.5f
+        val reaction = isReactionMode()
 
         when (style) {
             CameraRingStyle.NONE -> Unit
 
             CameraRingStyle.SOLID -> {
                 ringRect.set(frameRect)
-                ringRect.inset(-halfW * 0.4f, -halfW * 0.4f)
+                if (reaction) {
+                    ringRect.inset(halfW, halfW)
+                } else {
+                    ringRect.inset(-halfW * 0.4f, -halfW * 0.4f)
+                }
                 ringPaint.shader = null
                 ringPaint.color = color
                 ringPaint.strokeWidth = baseWidth
@@ -414,9 +570,13 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
 
             CameraRingStyle.GRADIENT_GLOW -> {
                 glowPaint.color = withAlpha(color, 72)
-                glowPaint.strokeWidth = baseWidth * 2.5f
+                glowPaint.strokeWidth = if (reaction) baseWidth * 2.0f else baseWidth * 2.5f
                 ringRect.set(frameRect)
-                ringRect.inset(-baseWidth * 0.35f, -baseWidth * 0.35f)
+                if (reaction) {
+                    ringRect.inset(glowPaint.strokeWidth * 0.5f, glowPaint.strokeWidth * 0.5f)
+                } else {
+                    ringRect.inset(-baseWidth * 0.35f, -baseWidth * 0.35f)
+                }
                 drawRingGeometry(canvas, ringRect, glowPaint)
 
                 rebuildRingShaderIfNeeded()
@@ -424,7 +584,11 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
                 ringPaint.color = color
                 ringPaint.strokeWidth = baseWidth
                 ringRect.set(frameRect)
-                ringRect.inset(-halfW * 0.3f, -halfW * 0.3f)
+                if (reaction) {
+                    ringRect.inset(halfW, halfW)
+                } else {
+                    ringRect.inset(-halfW * 0.3f, -halfW * 0.3f)
+                }
                 drawRingGeometry(canvas, ringRect, ringPaint)
             }
 
@@ -433,9 +597,17 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
                 if (level > 0.02f) {
                     val pulseExpand = baseWidth * (0.8f + level * 2.1f)
                     glowPaint.color = withAlpha(color, (40 + level * 145).roundToInt().coerceIn(0, 220))
-                    glowPaint.strokeWidth = baseWidth * (1.4f + level * 2.0f)
+                    glowPaint.strokeWidth = if (reaction) {
+                        baseWidth * (1.2f + level * 1.4f)
+                    } else {
+                        baseWidth * (1.4f + level * 2.0f)
+                    }
                     ringRect.set(frameRect)
-                    ringRect.inset(-pulseExpand, -pulseExpand)
+                    if (reaction) {
+                        ringRect.inset(glowPaint.strokeWidth * 0.5f, glowPaint.strokeWidth * 0.5f)
+                    } else {
+                        ringRect.inset(-pulseExpand, -pulseExpand)
+                    }
                     drawRingGeometry(canvas, ringRect, glowPaint)
                 }
 
@@ -444,7 +616,11 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
                 ringPaint.color = color
                 ringPaint.strokeWidth = baseWidth * (1f + level * 0.45f)
                 ringRect.set(frameRect)
-                ringRect.inset(-halfW * 0.35f, -halfW * 0.35f)
+                if (reaction) {
+                    ringRect.inset(ringPaint.strokeWidth * 0.5f, ringPaint.strokeWidth * 0.5f)
+                } else {
+                    ringRect.inset(-halfW * 0.35f, -halfW * 0.35f)
+                }
                 drawRingGeometry(canvas, ringRect, ringPaint)
             }
         }
@@ -458,25 +634,61 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         val barWidth = dpToPx(24f + level * 28f)
         val barHeight = dpToPx(4f)
         val cx = frameRect.centerX()
-        val cy = frameRect.bottom - dpToPx(6f)
+        val cy = if (state.layoutMode == CameraLayoutMode.HALF_TOP) {
+            frameRect.bottom - dpToPx(22f)
+        } else {
+            frameRect.bottom - dpToPx(6f)
+        }
         voiceBarPaint.color = withAlpha(state.ringColorArgb, (140 + level * 115).roundToInt().coerceIn(0, 255))
         ringRect.set(cx - barWidth * 0.5f, cy - barHeight * 0.5f, cx + barWidth * 0.5f, cy + barHeight * 0.5f)
         canvas.drawRoundRect(ringRect, barHeight * 0.5f, barHeight * 0.5f, voiceBarPaint)
     }
 
     private fun drawRingGeometry(canvas: Canvas, bounds: RectF, paint: Paint) {
-        when (state.shape) {
-            CameraShape.CIRCLE -> canvas.drawOval(bounds, paint)
-            CameraShape.BOX -> {
-                val r = minOf(bounds.width(), bounds.height()) * BOX_CORNER_RATIO
-                canvas.drawRoundRect(bounds, r, r, paint)
+        if (bounds.width() <= 0f || bounds.height() <= 0f) return
+        when (state.layoutMode) {
+            CameraLayoutMode.BUBBLE -> {
+                when (state.shape) {
+                    CameraShape.CIRCLE -> canvas.drawOval(bounds, paint)
+                    CameraShape.BOX -> {
+                        val r = minOf(bounds.width(), bounds.height()) * BOX_CORNER_RATIO
+                        canvas.drawRoundRect(bounds, r, r, paint)
+                    }
+                    CameraShape.PORTRAIT_CAPSULE -> {
+                        val r = minOf(bounds.width(), bounds.height()) * 0.5f
+                        canvas.drawRoundRect(bounds, r, r, paint)
+                    }
+                    CameraShape.BORDERLESS_CUTOUT -> {
+                        val r = minOf(bounds.width(), bounds.height()) * 0.16f
+                        canvas.drawRoundRect(bounds, r, r, paint)
+                    }
+                }
             }
-            CameraShape.PORTRAIT_CAPSULE -> {
-                val r = minOf(bounds.width(), bounds.height()) * 0.5f
-                canvas.drawRoundRect(bounds, r, r, paint)
+
+            CameraLayoutMode.HALF_TOP -> {
+                val r = minOf(dpToPx(REACTION_CORNER_DP), bounds.width() * 0.12f, bounds.height() * 0.25f)
+                reactionRingPath.reset()
+                reactionRingPath.addRoundRect(
+                    bounds,
+                    floatArrayOf(0f, 0f, 0f, 0f, r, r, r, r),
+                    Path.Direction.CW
+                )
+                canvas.drawPath(reactionRingPath, paint)
             }
-            CameraShape.BORDERLESS_CUTOUT -> {
-                val r = minOf(bounds.width(), bounds.height()) * 0.16f
+
+            CameraLayoutMode.HALF_BOTTOM -> {
+                val r = minOf(dpToPx(REACTION_CORNER_DP), bounds.width() * 0.12f, bounds.height() * 0.25f)
+                reactionRingPath.reset()
+                reactionRingPath.addRoundRect(
+                    bounds,
+                    floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f),
+                    Path.Direction.CW
+                )
+                canvas.drawPath(reactionRingPath, paint)
+            }
+
+            CameraLayoutMode.CORNER_LARGE -> {
+                val r = minOf(dpToPx(REACTION_CORNER_DP), bounds.width() * 0.18f, bounds.height() * 0.18f)
                 canvas.drawRoundRect(bounds, r, r, paint)
             }
         }
@@ -489,12 +701,20 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         val lineWidth = if (layout.lineCount > 0) layout.getLineWidth(0) else 0f
         val padH = dpToPx(10f)
         val padV = dpToPx(4f)
-        val maxPillWidth = frameRect.width() + dpToPx(8f)
+        val maxPillWidth = (frameRect.width() - dpToPx(16f)).coerceAtLeast(dpToPx(44f))
         val pillWidth = minOf(maxPillWidth, lineWidth + padH * 2f).coerceAtLeast(dpToPx(44f))
         val pillHeight = layout.height + padV * 2f
 
         val cx = frameRect.centerX()
-        val bottomY = minOf(height.toFloat() - dpToPx(2f), frameRect.bottom + pillHeight * 0.42f)
+        val bottomY = when (state.layoutMode) {
+            CameraLayoutMode.BUBBLE ->
+                minOf(height.toFloat() - dpToPx(2f), frameRect.bottom + pillHeight * 0.42f)
+            CameraLayoutMode.HALF_TOP ->
+                (frameRect.bottom - dpToPx(24f)).coerceAtLeast(pillHeight + dpToPx(4f))
+            CameraLayoutMode.HALF_BOTTOM,
+            CameraLayoutMode.CORNER_LARGE ->
+                (frameRect.bottom - dpToPx(10f)).coerceAtLeast(pillHeight + dpToPx(4f))
+        }
         val topY = bottomY - pillHeight
 
         labelPillRect.set(cx - pillWidth * 0.5f, topY, cx + pillWidth * 0.5f, bottomY)
@@ -510,7 +730,83 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         canvas.restoreToCount(save)
     }
 
+    private fun drawSplitHandleIfNeeded(canvas: Canvas) {
+        if (!isHalfScreenMode()) return
+        if (frameRect.width() <= 0f || frameRect.height() <= 0f) return
+
+        val dividerY = if (state.layoutMode == CameraLayoutMode.HALF_TOP) {
+            frameRect.bottom - dpToPx(1f)
+        } else {
+            frameRect.top + dpToPx(1f)
+        }
+        canvas.drawLine(frameRect.left, dividerY, frameRect.right, dividerY, splitDividerPaint)
+
+        val barW = minOf(dpToPx(56f), frameRect.width() * 0.32f)
+        val barH = dpToPx(5f)
+        val cx = frameRect.centerX()
+        val cy = if (state.layoutMode == CameraLayoutMode.HALF_TOP) {
+            frameRect.bottom - dpToPx(10f)
+        } else {
+            frameRect.top + dpToPx(10f)
+        }
+        splitHandleVisualRect.set(cx - barW * 0.5f, cy - barH * 0.5f, cx + barW * 0.5f, cy + barH * 0.5f)
+        val radius = barH * 0.5f
+        canvas.drawRoundRect(splitHandleVisualRect, radius, radius, splitHandleFillPaint)
+        canvas.drawRoundRect(splitHandleVisualRect, radius, radius, splitHandleStrokePaint)
+    }
+
+    private fun drawExpandShrinkButtonIfNeeded(canvas: Canvas) {
+        if (!shouldShowExpandShrinkButton()) return
+        if (expandShrinkVisualRect.width() <= 0f || expandShrinkVisualRect.height() <= 0f) return
+
+        val cx = expandShrinkVisualRect.centerX()
+        val cy = expandShrinkVisualRect.centerY()
+        val radius = expandShrinkVisualRect.width() * 0.5f
+        canvas.drawCircle(cx, cy, radius, expandButtonFillPaint)
+        canvas.drawCircle(cx, cy, radius, expandButtonRimPaint)
+
+        val arm = expandShrinkVisualRect.width() * 0.24f
+        val head = dpToPx(3.6f)
+        if (state.layoutMode == CameraLayoutMode.BUBBLE) {
+            // Outward diagonal arrows (Expand ⤢)
+            canvas.drawLine(cx - arm, cy + arm, cx + arm, cy - arm, expandButtonIconPaint)
+            canvas.drawLine(cx + arm, cy - arm, cx + arm - head, cy - arm, expandButtonIconPaint)
+            canvas.drawLine(cx + arm, cy - arm, cx + arm, cy - arm + head, expandButtonIconPaint)
+            canvas.drawLine(cx - arm, cy + arm, cx - arm + head, cy + arm, expandButtonIconPaint)
+            canvas.drawLine(cx - arm, cy + arm, cx - arm, cy + arm - head, expandButtonIconPaint)
+        } else {
+            // Inward diagonal arrows (Shrink ⤡)
+            val gap = dpToPx(1.6f)
+            canvas.drawLine(cx + arm, cy - arm, cx + gap, cy - gap, expandButtonIconPaint)
+            canvas.drawLine(cx + gap, cy - gap, cx + gap + head, cy - gap, expandButtonIconPaint)
+            canvas.drawLine(cx + gap, cy - gap, cx + gap, cy - gap - head, expandButtonIconPaint)
+
+            canvas.drawLine(cx - arm, cy + arm, cx - gap, cy + gap, expandButtonIconPaint)
+            canvas.drawLine(cx - gap, cy + gap, cx - gap - head, cy + gap, expandButtonIconPaint)
+            canvas.drawLine(cx - gap, cy + gap, cx - gap, cy + gap + head, expandButtonIconPaint)
+        }
+    }
+
     private fun recomputeMetricsAndLayout() {
+        if (isReactionMode() && explicitWidthPx > 0 && explicitHeightPx > 0) {
+            bubbleWidthPx = explicitWidthPx.toFloat()
+            bubbleHeightPx = explicitHeightPx.toFloat()
+            horizontalPaddingPx = 0f
+            topPaddingPx = 0f
+            rebuildLabelLayoutIfNeeded()
+
+            if (explicitWidthPx != desiredWidthPx || explicitHeightPx != desiredHeightPx) {
+                desiredWidthPx = explicitWidthPx
+                desiredHeightPx = explicitHeightPx
+                requestLayout()
+            }
+            if (width > 0 && height > 0) {
+                rebuildGeometry(width.toFloat(), height.toFloat())
+            }
+            invalidate()
+            return
+        }
+
         val baseDp = when (state.sizePreset) {
             CameraSizePreset.SMALL -> 104f
             CameraSizePreset.MEDIUM -> 144f
@@ -564,30 +860,118 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
     }
 
     private fun rebuildGeometry(viewW: Float, viewH: Float) {
-        val left = ((viewW - bubbleWidthPx) * 0.5f).coerceAtLeast(horizontalPaddingPx * 0.5f)
-        val top = topPaddingPx.coerceAtMost((viewH - bubbleHeightPx).coerceAtLeast(0f))
-        frameRect.set(left, top, left + bubbleWidthPx, top + bubbleHeightPx)
+        if (isReactionMode()) {
+            frameRect.set(0f, 0f, viewW, viewH)
+            clipPath.reset()
+            when (state.layoutMode) {
+                CameraLayoutMode.HALF_TOP -> {
+                    val r = minOf(dpToPx(REACTION_CORNER_DP), viewW * 0.12f, viewH * 0.25f)
+                    clipPath.addRoundRect(
+                        frameRect,
+                        floatArrayOf(0f, 0f, 0f, 0f, r, r, r, r),
+                        Path.Direction.CW
+                    )
+                    val handleZoneH = minOf(dpToPx(SPLIT_HANDLE_TOUCH_HEIGHT_DP), viewH * 0.35f)
+                    splitHandleTouchRect.set(0f, (viewH - handleZoneH).coerceAtLeast(0f), viewW, viewH)
+                }
 
-        clipPath.reset()
-        when (state.shape) {
-            CameraShape.CIRCLE -> clipPath.addOval(frameRect, Path.Direction.CW)
-            CameraShape.BOX -> {
-                val r = minOf(frameRect.width(), frameRect.height()) * BOX_CORNER_RATIO
-                clipPath.addRoundRect(frameRect, r, r, Path.Direction.CW)
+                CameraLayoutMode.HALF_BOTTOM -> {
+                    val r = minOf(dpToPx(REACTION_CORNER_DP), viewW * 0.12f, viewH * 0.25f)
+                    clipPath.addRoundRect(
+                        frameRect,
+                        floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f),
+                        Path.Direction.CW
+                    )
+                    val handleZoneH = minOf(dpToPx(SPLIT_HANDLE_TOUCH_HEIGHT_DP), viewH * 0.35f)
+                    splitHandleTouchRect.set(0f, 0f, viewW, handleZoneH)
+                }
+
+                CameraLayoutMode.CORNER_LARGE -> {
+                    val r = minOf(dpToPx(REACTION_CORNER_DP), viewW * 0.18f, viewH * 0.18f)
+                    clipPath.addRoundRect(frameRect, r, r, Path.Direction.CW)
+                    splitHandleTouchRect.setEmpty()
+                }
+
+                CameraLayoutMode.BUBBLE -> splitHandleTouchRect.setEmpty()
             }
-            CameraShape.PORTRAIT_CAPSULE -> {
-                val r = minOf(frameRect.width(), frameRect.height()) * 0.5f
-                clipPath.addRoundRect(frameRect, r, r, Path.Direction.CW)
+        } else {
+            val left = ((viewW - bubbleWidthPx) * 0.5f).coerceAtLeast(horizontalPaddingPx * 0.5f)
+            val top = topPaddingPx.coerceAtMost((viewH - bubbleHeightPx).coerceAtLeast(0f))
+            frameRect.set(left, top, left + bubbleWidthPx, top + bubbleHeightPx)
+
+            clipPath.reset()
+            when (state.shape) {
+                CameraShape.CIRCLE -> clipPath.addOval(frameRect, Path.Direction.CW)
+                CameraShape.BOX -> {
+                    val r = minOf(frameRect.width(), frameRect.height()) * BOX_CORNER_RATIO
+                    clipPath.addRoundRect(frameRect, r, r, Path.Direction.CW)
+                }
+                CameraShape.PORTRAIT_CAPSULE -> {
+                    val r = minOf(frameRect.width(), frameRect.height()) * 0.5f
+                    clipPath.addRoundRect(frameRect, r, r, Path.Direction.CW)
+                }
+                CameraShape.BORDERLESS_CUTOUT -> {
+                    val r = minOf(frameRect.width(), frameRect.height()) * 0.16f
+                    clipPath.addRoundRect(frameRect, r, r, Path.Direction.CW)
+                }
             }
-            CameraShape.BORDERLESS_CUTOUT -> {
-                val r = minOf(frameRect.width(), frameRect.height()) * 0.16f
-                clipPath.addRoundRect(frameRect, r, r, Path.Direction.CW)
-            }
+            splitHandleTouchRect.setEmpty()
         }
 
+        rebuildExpandShrinkRects(viewW, viewH)
         rebuildRingShaderIfNeeded()
         rebuildLabelLayoutIfNeeded()
     }
+
+    private fun rebuildExpandShrinkRects(viewW: Float, viewH: Float) {
+        val badgeSize = dpToPx(26f)
+        val halfBadge = badgeSize * 0.5f
+        val touchSize = dpToPx(40f)
+        val halfTouch = touchSize * 0.5f
+
+        val minCenterX = halfBadge + dpToPx(2f)
+        val maxCenterX = (viewW - halfBadge - dpToPx(2f)).coerceAtLeast(minCenterX)
+        val minCenterY = halfBadge + dpToPx(2f)
+        val maxCenterY = (viewH - halfBadge - dpToPx(2f)).coerceAtLeast(minCenterY)
+
+        val (rawCx, rawCy) = when (state.layoutMode) {
+            CameraLayoutMode.BUBBLE -> {
+                val inset = dpToPx(6f)
+                (frameRect.right - inset) to (frameRect.top + inset)
+            }
+            CameraLayoutMode.HALF_TOP -> {
+                // Keep clear of Android status bar (~36dp) and bottom split-resize handle
+                (frameRect.right - dpToPx(22f)) to dpToPx(48f).coerceAtMost(
+                    (viewH - dpToPx(36f)).coerceAtLeast(minCenterY)
+                )
+            }
+            CameraLayoutMode.HALF_BOTTOM -> {
+                // Keep clear of top split-resize handle touch zone (0..30dp)
+                (frameRect.right - dpToPx(22f)) to dpToPx(48f)
+            }
+            CameraLayoutMode.CORNER_LARGE -> {
+                (frameRect.right - dpToPx(20f)) to (frameRect.top + dpToPx(20f))
+            }
+        }
+
+        val cx = rawCx.coerceIn(minCenterX, maxCenterX)
+        val cy = rawCy.coerceIn(minCenterY, maxCenterY)
+        expandShrinkVisualRect.set(cx - halfBadge, cy - halfBadge, cx + halfBadge, cy + halfBadge)
+        expandShrinkTouchRect.set(
+            (cx - halfTouch).coerceAtLeast(0f),
+            (cy - halfTouch).coerceAtLeast(0f),
+            (cx + halfTouch).coerceAtMost(viewW.coerceAtLeast(touchSize)),
+            (cy + halfTouch).coerceAtMost(viewH.coerceAtLeast(touchSize))
+        )
+    }
+
+    private fun isReactionMode(): Boolean = state.layoutMode != CameraLayoutMode.BUBBLE
+
+    private fun isHalfScreenMode(): Boolean =
+        state.layoutMode == CameraLayoutMode.HALF_TOP || state.layoutMode == CameraLayoutMode.HALF_BOTTOM
+
+    private fun shouldShowExpandShrinkButton(): Boolean =
+        state.reactionLayoutUnlocked || isReactionMode()
 
     private fun rebuildRingShaderIfNeeded() {
         val cx = frameRect.centerX()
@@ -681,5 +1065,7 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
 
     private companion object {
         const val BOX_CORNER_RATIO = 0.18f
+        const val REACTION_CORNER_DP = 20f
+        const val SPLIT_HANDLE_TOUCH_HEIGHT_DP = 30f
     }
 }
