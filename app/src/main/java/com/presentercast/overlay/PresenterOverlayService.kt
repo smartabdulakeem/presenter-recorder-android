@@ -37,11 +37,14 @@ import com.presentercast.decks.toDeckValue
 import com.presentercast.recording.ProjectionConsentActivity
 import com.presentercast.recording.RecordingService
 import com.presentercast.recording.RecordingState
+import com.presentercast.security.ProLicenseManager
 import com.presentercast.settings.AppSettings
+import com.presentercast.settings.CalloutAnimation
 import com.presentercast.settings.CardPosition
 import com.presentercast.settings.EdgeSide
 import com.presentercast.settings.SettingsRepository
 import com.presentercast.settings.SfxStyle
+import com.presentercast.text.CalloutTextAnimator
 import java.io.File
 import java.time.Instant
 import java.util.UUID
@@ -186,12 +189,27 @@ class PresenterOverlayService : Service() {
                 sessionCoordinator.closeLiveWriter()
 
                 if (text.isNotEmpty()) {
+                    val clamped = latestSettings.clamped()
+                    val entitlements = ProLicenseManager.resolveEntitlements(clamped)
+                    val effectiveTheme = CalloutTextAnimator.resolveEffectiveTheme(
+                        card = CalloutCard(id = "", text = text, theme = ""),
+                        settings = clamped,
+                        proUnlocked = entitlements.canUseTajweedGoldTheme
+                    )
+                    val effectiveAnimation = if (entitlements.canUseAdvancedTextAnimations) {
+                        clamped.defaultCalloutAnimation
+                    } else {
+                        CalloutAnimation.POP
+                    }
                     val card = CalloutCard(
                         id = UUID.randomUUID().toString(),
                         text = text,
-                        position = latestSettings.defaultCardPosition.toDeckValue(),
-                        theme = latestSettings.defaultCardTheme.toDeckValue(),
-                        holdSeconds = latestSettings.calloutHoldSeconds
+                        position = clamped.defaultCardPosition.toDeckValue(),
+                        theme = effectiveTheme.toDeckValue(),
+                        holdSeconds = clamped.calloutHoldSeconds,
+                        animation = effectiveAnimation.toDeckValue(),
+                        loopAnimation = clamped.calloutLoopAnimation &&
+                            entitlements.canUseAdvancedTextAnimations
                     )
                     if (saveToDeckId != null) {
                         persistCardToDeck(saveToDeckId, card)
@@ -888,7 +906,29 @@ class PresenterOverlayService : Service() {
 
     private fun popCalloutCard(card: CalloutCard) {
         val clamped = latestSettings.clamped()
-        val position = if (card.position.isNotBlank()) card.cardPosition else clamped.defaultCardPosition
+        val entitlements = ProLicenseManager.resolveEntitlements(clamped)
+        val effectiveAnimation = CalloutTextAnimator.resolveEffectiveAnimation(
+            card = card,
+            settings = clamped,
+            proUnlocked = entitlements.canUseAdvancedTextAnimations
+        )
+        val effectiveTheme = CalloutTextAnimator.resolveEffectiveTheme(
+            card = card,
+            settings = clamped,
+            proUnlocked = entitlements.canUseTajweedGoldTheme
+        )
+        val effectiveLoop = (card.loopAnimation || clamped.calloutLoopAnimation) &&
+            entitlements.canUseAdvancedTextAnimations
+        val effectiveCard = card.copy(
+            theme = effectiveTheme.toDeckValue(),
+            animation = effectiveAnimation.toDeckValue(),
+            loopAnimation = effectiveLoop
+        )
+        val position = if (effectiveCard.position.isNotBlank()) {
+            effectiveCard.cardPosition
+        } else {
+            clamped.defaultCardPosition
+        }
         val gravity = when (position) {
             CardPosition.TOP -> Gravity.TOP or Gravity.CENTER_HORIZONTAL
             CardPosition.CENTER -> Gravity.CENTER
@@ -915,7 +955,7 @@ class PresenterOverlayService : Service() {
             existingParams.y = yOffset
             existingParams.flags = flags
             runCatching { windowManager.updateViewLayout(existing, existingParams) }
-            existing.showCard(card, clamped)
+            existing.showCard(effectiveCard, clamped, entitlements)
         } else {
             val view = PopUpCalloutView(this).apply {
                 onDismissed = { detachPopUpCalloutImmediate() }
@@ -934,7 +974,7 @@ class PresenterOverlayService : Service() {
             if (!added) return
             popUpCalloutView = view
             popUpCalloutParams = params
-            view.showCard(card, clamped)
+            view.showCard(effectiveCard, clamped, entitlements)
         }
 
         dependencies.audioCaptureCoordinator.triggerSfx(
