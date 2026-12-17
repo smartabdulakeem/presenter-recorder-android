@@ -10,6 +10,7 @@ import com.presentercast.decks.toDeckValue
 import com.presentercast.overlay.OverlayDependencies
 import com.presentercast.overlay.PresenterOverlayService
 import com.presentercast.recording.RecordingService
+import com.presentercast.settings.CalloutAnimation
 import com.presentercast.settings.CardPosition
 import com.presentercast.settings.CardTheme
 import com.presentercast.settings.SettingsRepository
@@ -98,6 +99,16 @@ class PresenterCastApp : Application() {
                         theme = CardTheme.ACCENT_PILL.toDeckValue(),
                         holdSeconds = 4.5f,
                         badge = "RTL"
+                    ),
+                    CalloutCard(
+                        id = "starter-card-3",
+                        text = "When you see **ن\u06E1** or **tanween** — **ب\u064B ب\u064D ب\u064C**",
+                        position = CardPosition.CENTER.toDeckValue(),
+                        theme = CardTheme.TAJWEED_GOLD.toDeckValue(),
+                        holdSeconds = 5.5f,
+                        badge = "Tajweed",
+                        animation = CalloutAnimation.FOCUS_PART.toDeckValue(),
+                        loopAnimation = true
                     )
                 )
             )

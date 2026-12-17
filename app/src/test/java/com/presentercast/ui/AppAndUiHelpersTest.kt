@@ -6,7 +6,13 @@ import com.presentercast.decks.CalloutDeck
 import com.presentercast.decks.DeckDecodeResult
 import com.presentercast.decks.DeckJsonCodec
 import com.presentercast.decks.DeckRepository
+import com.presentercast.security.LegalPolicyContent
+import com.presentercast.security.ProLicenseManager
 import com.presentercast.settings.AppSettings
+import com.presentercast.settings.ArabicFontStyle
+import com.presentercast.settings.CalloutAnimation
+import com.presentercast.settings.CameraLayoutMode
+import com.presentercast.settings.CardTheme
 import java.io.File
 import java.nio.file.Files
 import org.junit.After
@@ -47,8 +53,14 @@ class AppAndUiHelpersTest {
         assertTrue(firstSeeded)
         assertEquals(1, repo.decks.value.size)
         val deck = repo.decks.value.first()
-        assertEquals(2, deck.cards.size)
+        assertEquals(3, deck.cards.size)
         assertTrue(deck.cards.any { it.text.contains("مرحباً") })
+        val tajweedCard = deck.cards.firstOrNull { it.id == "starter-card-3" }
+        assertTrue(tajweedCard != null)
+        assertEquals("When you see **ن\u06E1** or **tanween** — **ب\u064B ب\u064D ب\u064C**", tajweedCard!!.text)
+        assertEquals(CardTheme.TAJWEED_GOLD, tajweedCard.cardTheme)
+        assertEquals(CalloutAnimation.FOCUS_PART, tajweedCard.calloutAnimation)
+        assertTrue(tajweedCard.loopAnimation)
 
         val roundTrip = DeckJsonCodec.decode(DeckJsonCodec.encode(deck))
         assertTrue(roundTrip is DeckDecodeResult.Ok)
@@ -172,5 +184,135 @@ class AppAndUiHelpersTest {
         assertEquals("A", roundTripSync.commitIfNeeded())
         assertTrue(roundTripSync.onPersistedChanged(persistedValue = "", isFocused = false))
         assertEquals("", roundTripSync.draft)
+    }
+
+    @Test
+    fun launchGateResolverEnforcesSplashTermsAppLockAndNoLockoutFallback() {
+        val proKey = ProLicenseManager.generateKey("TEST-LOCK")
+        val policyVersion = LegalPolicyContent.CURRENT_POLICY_VERSION
+
+        // 1. Splash always takes precedence while splashDone == false
+        assertEquals(
+            LaunchGateStage.SPLASH,
+            LaunchGateResolver.resolve(
+                splashDone = false,
+                settings = AppSettings(
+                    termsAcceptedVersion = policyVersion,
+                    appLockEnabled = true,
+                    proLicenseKey = proKey
+                ),
+                isUnlockedThisSession = false,
+                deviceSupportsLock = true
+            )
+        )
+
+        // 2. Mandatory Terms/Policy Gate blocks until termsAcceptedVersion >= CURRENT_POLICY_VERSION
+        assertEquals(
+            LaunchGateStage.TERMS_CONSENT,
+            LaunchGateResolver.resolve(
+                splashDone = true,
+                settings = AppSettings(
+                    termsAcceptedVersion = policyVersion - 1,
+                    appLockEnabled = true,
+                    proLicenseKey = proKey
+                ),
+                isUnlockedThisSession = false,
+                deviceSupportsLock = true
+            )
+        )
+
+        // 3. App Lock activates ONLY when appLockEnabled && Pro unlocked && deviceSupportsLock && !unlocked
+        val lockedProSettings = AppSettings(
+            termsAcceptedVersion = policyVersion,
+            appLockEnabled = true,
+            proLicenseKey = proKey
+        )
+        assertEquals(
+            LaunchGateStage.APP_LOCK,
+            LaunchGateResolver.resolve(
+                splashDone = true,
+                settings = lockedProSettings,
+                isUnlockedThisSession = false,
+                deviceSupportsLock = true
+            )
+        )
+
+        // 4. Once authenticated this session, proceeds to READY
+        assertEquals(
+            LaunchGateStage.READY,
+            LaunchGateResolver.resolve(
+                splashDone = true,
+                settings = lockedProSettings,
+                isUnlockedThisSession = true,
+                deviceSupportsLock = true
+            )
+        )
+
+        // 5. CRITICAL: No lockout when device has no biometric/PIN enrolled (!deviceSupportsLock)
+        assertEquals(
+            LaunchGateStage.READY,
+            LaunchGateResolver.resolve(
+                splashDone = true,
+                settings = lockedProSettings,
+                isUnlockedThisSession = false,
+                deviceSupportsLock = false
+            )
+        )
+
+        // 6. No lockout when user is Free or has invalid/tampered Pro key (!isPro)
+        assertEquals(
+            LaunchGateStage.READY,
+            LaunchGateResolver.resolve(
+                splashDone = true,
+                settings = lockedProSettings.copy(proLicenseKey = ""),
+                isUnlockedThisSession = false,
+                deviceSupportsLock = true
+            )
+        )
+        assertEquals(
+            LaunchGateStage.READY,
+            LaunchGateResolver.resolve(
+                splashDone = true,
+                settings = lockedProSettings.copy(proLicenseKey = "SMARTCAST-PRO-AAAAAAAA-BBBBBBBB"),
+                isUnlockedThisSession = false,
+                deviceSupportsLock = true
+            )
+        )
+
+        // 7. No lock when appLockEnabled == false
+        assertEquals(
+            LaunchGateStage.READY,
+            LaunchGateResolver.resolve(
+                splashDone = true,
+                settings = lockedProSettings.copy(appLockEnabled = false),
+                isUnlockedThisSession = false,
+                deviceSupportsLock = true
+            )
+        )
+    }
+
+    @Test
+    fun resetConfigurableSettingsPreservesTermsAcceptanceAndProLicense() {
+        val proKey = ProLicenseManager.generateKey("OWNER")
+        val customized = AppSettings(
+            arabicFontStyle = ArabicFontStyle.SCHEHERAZADE_NEW,
+            defaultCalloutAnimation = CalloutAnimation.WORD_SPOTLIGHT,
+            calloutLoopAnimation = true,
+            cameraLayoutMode = CameraLayoutMode.HALF_TOP,
+            cameraSplitFraction = 0.60f,
+            termsAcceptedVersion = LegalPolicyContent.CURRENT_POLICY_VERSION,
+            appLockEnabled = true,
+            proLicenseKey = proKey
+        )
+
+        val reset = resetConfigurableSettings(customized)
+        assertEquals(ArabicFontStyle.AMIRI_QURAN, reset.arabicFontStyle)
+        assertEquals(CalloutAnimation.POP, reset.defaultCalloutAnimation)
+        assertFalse(reset.calloutLoopAnimation)
+        assertEquals(CameraLayoutMode.BUBBLE, reset.cameraLayoutMode)
+        assertEquals(0.45f, reset.cameraSplitFraction, 0.001f)
+        assertFalse(reset.appLockEnabled)
+        assertEquals(LegalPolicyContent.CURRENT_POLICY_VERSION, reset.termsAcceptedVersion)
+        assertEquals(proKey, reset.proLicenseKey)
     }
 }

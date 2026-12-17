@@ -7,7 +7,9 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -18,6 +20,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -25,7 +28,17 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import com.presentercast.PresenterCastApp
+import com.presentercast.settings.ArabicFontStyle
+import com.presentercast.text.ArabicKeypadLayout
+import com.presentercast.text.ArabicKeypadView
+import com.presentercast.text.ArabicTypography
+import com.presentercast.text.KeypadEditResult
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 /**
  * Translucent bottom-sheet Activity for entering live multilingual callouts mid-recording.
@@ -38,8 +51,13 @@ class LiveWriterActivity : ComponentActivity() {
 
     private lateinit var inputField: EditText
     private lateinit var saveToDeckCheck: CheckBox
+    private lateinit var keyboardModeBtn: TextView
+    private lateinit var focusWrapBtn: TextView
+    private lateinit var arabicKeypadView: ArabicKeypadView
     private var notifiedService = false
     private var targetDeckId: String? = null
+    private var isArabicKeypadVisible = false
+    private var currentArabicFontStyle: ArabicFontStyle = ArabicFontStyle.AMIRI_QURAN
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -110,6 +128,7 @@ class LiveWriterActivity : ComponentActivity() {
             setHintTextColor(0xFF64748B.toInt())
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            includeFontPadding = true
             textDirection = View.TEXT_DIRECTION_FIRST_STRONG_LTR
             textAlignment = View.TEXT_ALIGNMENT_TEXT_START
             inputType = InputType.TYPE_CLASS_TEXT or
@@ -126,6 +145,18 @@ class LiveWriterActivity : ComponentActivity() {
                 setColor(0xFF1E293B.toInt())
                 setStroke(dpToPx(1), 0x4438BDF8)
             }
+            setOnClickListener {
+                if (isArabicKeypadVisible) {
+                    hideKeyboard()
+                }
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) {
+                    applyInputTypography()
+                }
+            })
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEND) {
                     submitAndPop()
@@ -135,7 +166,57 @@ class LiveWriterActivity : ComponentActivity() {
                 }
             }
         }
-        sheet.addView(inputField, matchWrapWithBottomMargin(dpToPx(10)))
+        sheet.addView(inputField, matchWrapWithBottomMargin(dpToPx(8)))
+
+        val toolbarRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        keyboardModeBtn = TextView(this).apply {
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(12), dpToPx(7), dpToPx(12), dpToPx(7))
+            setOnClickListener {
+                if (isArabicKeypadVisible) {
+                    switchToEnglishKeyboard()
+                } else {
+                    switchToArabicKeypad()
+                }
+            }
+        }
+        focusWrapBtn = TextView(this).apply {
+            text = "★ Focus"
+            gravity = Gravity.CENTER
+            setTextColor(0xFFFDE68A.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(12), dpToPx(7), dpToPx(12), dpToPx(7))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpToPxF(10f)
+                setColor(0x33D4AF37)
+                setStroke(dpToPx(1), 0xFFD4AF37.toInt())
+            }
+            setOnClickListener { applyFocusWrap() }
+        }
+        toolbarRow.addView(
+            keyboardModeBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dpToPx(8)
+            }
+        )
+        toolbarRow.addView(
+            focusWrapBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        sheet.addView(toolbarRow, matchWrapWithBottomMargin(dpToPx(8)))
 
         val footer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -172,10 +253,50 @@ class LiveWriterActivity : ComponentActivity() {
             marginEnd = dpToPx(10)
         })
         footer.addView(popButton)
-        sheet.addView(footer, matchWrapWithBottomMargin(0))
+        sheet.addView(footer, matchWrapWithBottomMargin(dpToPx(8)))
+
+        arabicKeypadView = ArabicKeypadView(this).apply {
+            visibility = View.GONE
+            onInsertText = { insertion ->
+                val current = inputField.text?.toString().orEmpty()
+                val res = ArabicKeypadLayout.insertAtCursor(
+                    text = current,
+                    selStart = inputField.selectionStart.coerceAtLeast(0),
+                    selEnd = inputField.selectionEnd.coerceAtLeast(0),
+                    insertion = insertion
+                )
+                applyKeypadEdit(res)
+            }
+            onBackspace = {
+                val current = inputField.text?.toString().orEmpty()
+                val res = ArabicKeypadLayout.backspaceAtCursor(
+                    text = current,
+                    selStart = inputField.selectionStart.coerceAtLeast(0),
+                    selEnd = inputField.selectionEnd.coerceAtLeast(0)
+                )
+                applyKeypadEdit(res)
+            }
+            onToggleFocusWrap = { applyFocusWrap() }
+            onSwitchToEnglishKeyboard = { switchToEnglishKeyboard() }
+        }
+        sheet.addView(arabicKeypadView, matchWrapWithBottomMargin(0))
+
+        updateKeyboardModeToggleStyle()
+
+        val sheetScroller = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            isFillViewport = false
+            addView(
+                sheet,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
 
         root.addView(
-            sheet,
+            sheetScroller,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
@@ -194,6 +315,8 @@ class LiveWriterActivity : ComponentActivity() {
 
         setContentView(root)
 
+        observeArabicFontSetting()
+
         onBackPressedDispatcher.addCallback(
             this,
             object : OnBackPressedCallback(true) {
@@ -204,11 +327,120 @@ class LiveWriterActivity : ComponentActivity() {
         )
 
         inputField.post {
-            inputField.requestFocus()
-            WindowInsetsControllerCompat(window, inputField).show(WindowInsetsCompat.Type.ime())
-            val imm = getSystemService(InputMethodManager::class.java)
-            imm?.showSoftInput(inputField, InputMethodManager.SHOW_IMPLICIT)
+            showEnglishKeyboard()
         }
+    }
+
+    private fun observeArabicFontSetting() {
+        val settingsRepo = (applicationContext as? PresenterCastApp)?.container?.settingsRepository ?: return
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                settingsRepo.settings.collect { settings ->
+                    currentArabicFontStyle = settings.arabicFontStyle
+                    arabicKeypadView.setFontStyle(currentArabicFontStyle)
+                    applyInputTypography()
+                }
+            }
+        }
+    }
+
+    private fun applyInputTypography() {
+        val text = inputField.text?.toString().orEmpty()
+        val useArabicFont = isArabicKeypadVisible ||
+            ArabicTypography.containsArabic(text) ||
+            ArabicTypography.containsHarakat(text)
+        if (useArabicFont) {
+            inputField.typeface = ArabicTypography.resolveTypeface(
+                context = this,
+                style = currentArabicFontStyle,
+                bold = false
+            )
+            val mult = ArabicTypography.recommendedLineHeightMultiplier(text.ifEmpty { "ب" })
+            inputField.setLineSpacing(0f, mult)
+        } else {
+            inputField.typeface = Typeface.DEFAULT
+            inputField.setLineSpacing(0f, 1.15f)
+        }
+    }
+
+    private fun switchToArabicKeypad() {
+        isArabicKeypadVisible = true
+        inputField.showSoftInputOnFocus = false
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+        hideKeyboard()
+        arabicKeypadView.visibility = View.VISIBLE
+        updateKeyboardModeToggleStyle()
+        applyInputTypography()
+        inputField.requestFocus()
+    }
+
+    private fun switchToEnglishKeyboard() {
+        isArabicKeypadVisible = false
+        arabicKeypadView.visibility = View.GONE
+        inputField.showSoftInputOnFocus = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        } else {
+            @Suppress("DEPRECATION")
+            window.setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            )
+        }
+        updateKeyboardModeToggleStyle()
+        applyInputTypography()
+        showEnglishKeyboard()
+    }
+
+    private fun showEnglishKeyboard() {
+        inputField.post {
+            if (!isArabicKeypadVisible && !isFinishing) {
+                inputField.requestFocus()
+                WindowInsetsControllerCompat(window, inputField).show(WindowInsetsCompat.Type.ime())
+                val imm = getSystemService(InputMethodManager::class.java)
+                imm?.showSoftInput(inputField, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+    }
+
+    private fun updateKeyboardModeToggleStyle() {
+        if (isArabicKeypadVisible) {
+            keyboardModeBtn.text = "EN ⌨"
+            keyboardModeBtn.setTextColor(Color.WHITE)
+            keyboardModeBtn.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpToPxF(10f)
+                setColor(0xFF1D4ED8.toInt())
+                setStroke(dpToPx(1), 0x8838BDF8.toInt())
+            }
+        } else {
+            keyboardModeBtn.text = "عربي · Harakat"
+            keyboardModeBtn.setTextColor(0xFFE0F2FE.toInt())
+            keyboardModeBtn.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpToPxF(10f)
+                setColor(0xFF1E3A5F.toInt())
+                setStroke(dpToPx(1), 0x5538BDF8)
+            }
+        }
+    }
+
+    private fun applyFocusWrap() {
+        val current = inputField.text?.toString().orEmpty()
+        val result = ArabicKeypadLayout.wrapSelectionWithFocus(
+            text = current,
+            selStart = inputField.selectionStart.coerceAtLeast(0),
+            selEnd = inputField.selectionEnd.coerceAtLeast(0)
+        )
+        applyKeypadEdit(result)
+    }
+
+    private fun applyKeypadEdit(result: KeypadEditResult) {
+        inputField.setText(result.text)
+        val safeStart = result.selectionStart.coerceIn(0, result.text.length)
+        val safeEnd = result.selectionEnd.coerceIn(0, result.text.length)
+        inputField.setSelection(safeStart, safeEnd)
+        inputField.requestFocus()
     }
 
     override fun onUserLeaveHint() {

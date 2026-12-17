@@ -35,3 +35,7 @@
 -keep class com.presentercast.recording.RecordingService { *; }
 -keep class com.presentercast.overlay.LiveWriterActivity { *; }
 -keep class com.presentercast.overlay.PresenterOverlayService { *; }
+
+# Keep AndroidX BiometricPrompt callbacks and crypto classes
+-keep class androidx.biometric.** { *; }
+-dontwarn androidx.biometric.**

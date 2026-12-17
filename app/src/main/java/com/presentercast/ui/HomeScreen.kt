@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.WorkspacePremium
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
@@ -64,9 +65,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.presentercast.decks.CalloutDeck
 import com.presentercast.recording.RecordingState
+import com.presentercast.security.IntegrityStatus
+import com.presentercast.security.ProEntitlements
 import com.presentercast.settings.AppSettings
+import com.presentercast.settings.ArabicFontStyle
 import com.presentercast.settings.AudioMode
 import com.presentercast.settings.BackgroundMode
+import com.presentercast.settings.CalloutAnimation
+import com.presentercast.settings.CameraLayoutMode
 import com.presentercast.settings.CameraShape
 import com.presentercast.settings.OrientationMode
 import com.presentercast.settings.VideoResolution
@@ -82,6 +88,9 @@ fun HomeScreen(
     settings: AppSettings,
     decks: List<CalloutDeck>,
     lastSavedUri: Uri?,
+    entitlements: ProEntitlements,
+    integrityStatus: IntegrityStatus,
+    onOpenProActivation: () -> Unit,
     onLaunchOverlay: () -> Unit,
     onStopOverlay: () -> Unit,
     onStopRecording: () -> Unit,
@@ -107,7 +116,10 @@ fun HomeScreen(
         HomeHeader(
             isOverlayRunning = isOverlayRunning,
             recordingState = recordingState,
-            countdownRemaining = countdownRemaining
+            countdownRemaining = countdownRemaining,
+            entitlements = entitlements,
+            integrityStatus = integrityStatus,
+            onOpenProActivation = onOpenProActivation
         )
 
         if (!permissions.canDrawOverlays) {
@@ -125,6 +137,12 @@ fun HomeScreen(
             onLaunchOverlay = onLaunchOverlay,
             onStopOverlay = onStopOverlay,
             onStopRecording = onStopRecording
+        )
+
+        SmartCastProStatusCard(
+            entitlements = entitlements,
+            integrityStatus = integrityStatus,
+            onOpenProActivation = onOpenProActivation
         )
 
         PermissionsCard(
@@ -158,7 +176,10 @@ fun HomeScreen(
 private fun HomeHeader(
     isOverlayRunning: Boolean,
     recordingState: RecordingState,
-    countdownRemaining: Int
+    countdownRemaining: Int,
+    entitlements: ProEntitlements,
+    integrityStatus: IntegrityStatus,
+    onOpenProActivation: () -> Unit
 ) {
     val (statusLabel, containerColor, contentColor) = when {
         recordingState == RecordingState.RECORDING -> Triple(
@@ -188,35 +209,127 @@ private fun HomeHeader(
         )
     }
 
-    Row(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = "SmartCast",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "SmartCast",
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Floating arrows, callouts & clean MP4 capture",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = containerColor
+            ) {
+                Text(
+                    text = statusLabel,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = contentColor
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ProBadgePill(
+                unlocked = entitlements.isPro,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable(onClick = onOpenProActivation)
             )
+            IntegrityBadgePill(status = integrityStatus)
+        }
+    }
+}
+
+@Composable
+private fun SmartCastProStatusCard(
+    entitlements: ProEntitlements,
+    integrityStatus: IntegrityStatus,
+    onOpenProActivation: () -> Unit
+) {
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WorkspacePremium,
+                        contentDescription = null,
+                        tint = if (entitlements.isPro) {
+                            androidx.compose.ui.graphics.Color(0xFF10B981)
+                        } else {
+                            androidx.compose.ui.graphics.Color(0xFFD4AF37)
+                        }
+                    )
+                    Text(
+                        text = if (entitlements.isPro) {
+                            "SmartCast Pro Active"
+                        } else {
+                            "SmartCast Pro Edition"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                ProBadgePill(unlocked = entitlements.isPro)
+            }
+
             Text(
-                text = "Floating arrows, callouts & clean MP4 capture",
-                style = MaterialTheme.typography.bodyMedium,
+                text = if (entitlements.isPro) {
+                    "Offline license verified. Half-Screen Reaction Camera, AI Background Cutout, 6 Animated Callouts, Tajweed Gold & Biometric App Lock are unlocked."
+                } else {
+                    "Unlock Half-Screen Reaction Camera, AI Cutout/Blur, 6 Animated & Focus-Part Text Styles, Tajweed Gold & Biometric/PIN App Lock."
+                },
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-        }
-        Spacer(modifier = Modifier.width(8.dp))
-        Surface(
-            shape = RoundedCornerShape(999.dp),
-            color = containerColor
-        ) {
-            Text(
-                text = statusLabel,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = contentColor
-            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                IntegrityBadgePill(status = integrityStatus)
+                if (entitlements.isPro) {
+                    OutlinedButton(onClick = onOpenProActivation) {
+                        Text("Manage Key")
+                    }
+                } else {
+                    FilledTonalButton(onClick = onOpenProActivation) {
+                        Text("Activate Pro Key")
+                    }
+                }
+            }
         }
     }
 }
@@ -668,7 +781,11 @@ private fun SessionSummaryCard(
             )
             SummaryLine(
                 label = "Camera Style",
-                value = "${if (settings.useFrontCamera) "Front" else "Back"} · ${settings.cameraShape.displayLabel()} · ${settings.cameraBackgroundMode.displayLabel()}"
+                value = "${if (settings.useFrontCamera) "Front" else "Back"} · ${settings.cameraLayoutMode.displayLabel()} · ${settings.cameraShape.displayLabel()} · ${settings.cameraBackgroundMode.displayLabel()}"
+            )
+            SummaryLine(
+                label = "Text & Arabic",
+                value = "${settings.arabicFontStyle.displayLabel()} · ${settings.defaultCalloutAnimation.displayLabel()}${if (settings.calloutLoopAnimation) " ↻" else ""}"
             )
         }
     }
@@ -753,4 +870,28 @@ internal fun BackgroundMode.displayLabel(): String = when (this) {
     BackgroundMode.CUTOUT -> "Cutout"
     BackgroundMode.SOLID_COLOR -> "Solid Color"
     BackgroundMode.BLUR -> "Blur"
+}
+
+internal fun CameraLayoutMode.displayLabel(): String = when (this) {
+    CameraLayoutMode.BUBBLE -> "Bubble"
+    CameraLayoutMode.HALF_TOP -> "Half Top"
+    CameraLayoutMode.HALF_BOTTOM -> "Half Bot"
+    CameraLayoutMode.CORNER_LARGE -> "1/3 Box"
+}
+
+internal fun ArabicFontStyle.displayLabel(): String = when (this) {
+    ArabicFontStyle.AMIRI_QURAN -> "Amiri Quran"
+    ArabicFontStyle.AMIRI_BOLD -> "Amiri Bold"
+    ArabicFontStyle.SCHEHERAZADE_NEW -> "Scheherazade New"
+    ArabicFontStyle.SYSTEM_DEFAULT -> "System Default"
+}
+
+internal fun CalloutAnimation.displayLabel(): String = when (this) {
+    CalloutAnimation.POP -> "Pop & Hold"
+    CalloutAnimation.TYPEWRITER -> "Typewriter"
+    CalloutAnimation.WORD_SPOTLIGHT -> "Word Spotlight"
+    CalloutAnimation.PULSE_LOOP -> "Pulse Loop"
+    CalloutAnimation.FLOAT_BOUNCE -> "Float Bounce"
+    CalloutAnimation.KINETIC_DROP -> "Kinetic Drop"
+    CalloutAnimation.FOCUS_PART -> "Focus Part"
 }
