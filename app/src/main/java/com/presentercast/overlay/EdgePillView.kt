@@ -41,6 +41,7 @@ class EdgePillView @JvmOverloads constructor(
 
     var onPillTapped: (() -> Unit)? = null
     var onPillLongPressed: (() -> Unit)? = null
+    var onQuickDrawTapped: (() -> Unit)? = null
     var onDragDelta: ((dx: Int, dy: Int) -> Unit)? = null
     var onDragFinished: ((rawCenterX: Float) -> Unit)? = null
     var onOutsideTouch: (() -> Unit)? = null
@@ -82,6 +83,7 @@ class EdgePillView @JvmOverloads constructor(
     private val collapsedPillContainer: LinearLayout
     private val pillStatusDot: View
     private val pillLabelText: TextView
+    private val pillDrawBtn: TextView
 
     // Quick Bar panel views
     private val quickBarContainer: LinearLayout
@@ -118,6 +120,7 @@ class EdgePillView @JvmOverloads constructor(
         val dotAndLabel = collapsedPillContainer.getChildAt(0) as LinearLayout
         pillStatusDot = dotAndLabel.getChildAt(0)
         pillLabelText = dotAndLabel.getChildAt(1) as TextView
+        pillDrawBtn = collapsedPillContainer.getChildAt(1) as TextView
 
         quickBarContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -433,6 +436,13 @@ class EdgePillView @JvmOverloads constructor(
         pillLabelText.text = label
         pillLabelText.visibility = if (label == "●") View.GONE else View.VISIBLE
 
+        pillDrawBtn.text = if (currentState.annotateMode) "✓" else "✎"
+        pillDrawBtn.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(if (currentState.annotateMode) 0xFF2563EB.toInt() else 0x33FFFFFF)
+        }
+        pillDrawBtn.setTextColor(Color.WHITE)
+
         val cornerRadii = if (currentSettings.edgePillSide == EdgeSide.RIGHT) {
             floatArrayOf(dpToPxF(16f), dpToPxF(16f), 0f, 0f, 0f, 0f, dpToPxF(16f), dpToPxF(16f))
         } else {
@@ -608,24 +618,25 @@ class EdgePillView @JvmOverloads constructor(
         val longPressTimeout = ViewConfiguration.getLongPressTimeout().toLong()
 
         val container = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dpToPx(10), dpToPx(12), dpToPx(10), dpToPx(12))
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dpToPx(7), dpToPx(9), dpToPx(7), dpToPx(9))
             elevation = dpToPx(8).toFloat()
-            minimumWidth = dpToPx(34)
-            minimumHeight = dpToPx(48)
+            minimumWidth = dpToPx(38)
+            minimumHeight = dpToPx(76)
         }
 
         val inner = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dpToPx(2), dpToPx(2), dpToPx(2), dpToPx(6))
         }
         val dot = View(context).apply {
             layoutParams = LinearLayout.LayoutParams(dpToPx(10), dpToPx(10))
         }
         val label = TextView(context).apply {
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             gravity = Gravity.CENTER
         }
@@ -634,6 +645,18 @@ class EdgePillView @JvmOverloads constructor(
             topMargin = dpToPx(3)
         })
         container.addView(inner)
+
+        val quickDrawButton = TextView(context).apply {
+            text = "✎"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(dpToPx(28), dpToPx(28)).apply {
+                topMargin = dpToPx(2)
+            }
+        }
+        container.addView(quickDrawButton)
 
         var downRawX = 0f
         var downRawY = 0f
@@ -649,60 +672,66 @@ class EdgePillView @JvmOverloads constructor(
             }
         }
 
-        container.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    lastRawX = event.rawX
-                    lastRawY = event.rawY
-                    dragging = false
-                    longPressed = false
-                    removeCallbacks(longPressRunnable)
-                    postDelayed(longPressRunnable, longPressTimeout)
-                    true
-                }
-
-                MotionEvent.ACTION_MOVE -> {
-                    val rawX = event.rawX
-                    val rawY = event.rawY
-                    if (!dragging && hypot(rawX - downRawX, rawY - downRawY) >= touchSlop) {
-                        dragging = true
+        fun attachPillTouch(target: View, onTap: () -> Unit) {
+            target.setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        lastRawX = event.rawX
+                        lastRawY = event.rawY
+                        dragging = false
+                        longPressed = false
                         removeCallbacks(longPressRunnable)
-                        lastRawX = rawX
-                        lastRawY = rawY
-                    } else if (dragging) {
-                        val dx = (rawX - lastRawX).roundToInt()
-                        val dy = (rawY - lastRawY).roundToInt()
-                        if (dx != 0 || dy != 0) {
-                            lastRawX += dx
-                            lastRawY += dy
-                            onDragDelta?.invoke(dx, dy)
+                        postDelayed(longPressRunnable, longPressTimeout)
+                        true
+                    }
+
+                    MotionEvent.ACTION_MOVE -> {
+                        val rawX = event.rawX
+                        val rawY = event.rawY
+                        if (!dragging && hypot(rawX - downRawX, rawY - downRawY) >= touchSlop) {
+                            dragging = true
+                            removeCallbacks(longPressRunnable)
+                            lastRawX = rawX
+                            lastRawY = rawY
+                        } else if (dragging) {
+                            val dx = (rawX - lastRawX).roundToInt()
+                            val dy = (rawY - lastRawY).roundToInt()
+                            if (dx != 0 || dy != 0) {
+                                lastRawX += dx
+                                lastRawY += dy
+                                onDragDelta?.invoke(dx, dy)
+                            }
                         }
+                        true
                     }
-                    true
-                }
 
-                MotionEvent.ACTION_UP -> {
-                    removeCallbacks(longPressRunnable)
-                    if (dragging) {
-                        onDragFinished?.invoke(event.rawX)
-                    } else if (!longPressed) {
-                        onPillTapped?.invoke()
+                    MotionEvent.ACTION_UP -> {
+                        removeCallbacks(longPressRunnable)
+                        if (dragging) {
+                            onDragFinished?.invoke(event.rawX)
+                        } else if (!longPressed) {
+                            onTap()
+                        }
+                        dragging = false
+                        true
                     }
-                    dragging = false
-                    true
-                }
 
-                MotionEvent.ACTION_CANCEL -> {
-                    removeCallbacks(longPressRunnable)
-                    dragging = false
-                    true
-                }
+                    MotionEvent.ACTION_CANCEL -> {
+                        removeCallbacks(longPressRunnable)
+                        dragging = false
+                        true
+                    }
 
-                else -> false
+                    else -> false
+                }
             }
         }
+
+        attachPillTouch(container) { onPillTapped?.invoke() }
+        attachPillTouch(inner) { onPillTapped?.invoke() }
+        attachPillTouch(quickDrawButton) { onQuickDrawTapped?.invoke() }
 
         return container
     }

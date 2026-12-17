@@ -439,4 +439,25 @@ class OverlaySessionCoordinatorTest {
         assertEquals(1080 - 360, rotatedBackPortraitCam.x)
         assertEquals(400, rotatedBackPortraitCam.y)
     }
+
+    @Test
+    fun android11Through13RequiresCameraForegroundServiceTypeWhenCameraEnabled() {
+        // API 29: no typed FGS constant required
+        assertEquals(0, OverlayFgsTypeResolver.resolve(sdkInt = 29, includeCamera = true))
+        // API 30-33 (including Android 13 = API 33): FOREGROUND_SERVICE_TYPE_CAMERA (64) required!
+        assertEquals(
+            OverlayFgsTypeResolver.FGS_TYPE_CAMERA,
+            OverlayFgsTypeResolver.resolve(sdkInt = 33, includeCamera = true)
+        )
+        assertEquals(0, OverlayFgsTypeResolver.resolve(sdkInt = 33, includeCamera = false))
+        // API 34+: SPECIAL_USE alone or SPECIAL_USE | CAMERA
+        assertEquals(
+            OverlayFgsTypeResolver.FGS_TYPE_SPECIAL_USE,
+            OverlayFgsTypeResolver.resolve(sdkInt = 34, includeCamera = false)
+        )
+        assertEquals(
+            OverlayFgsTypeResolver.FGS_TYPE_SPECIAL_USE or OverlayFgsTypeResolver.FGS_TYPE_CAMERA,
+            OverlayFgsTypeResolver.resolve(sdkInt = 34, includeCamera = true)
+        )
+    }
 }

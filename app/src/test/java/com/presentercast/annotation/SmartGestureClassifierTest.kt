@@ -255,4 +255,28 @@ class SmartGestureClassifierTest {
         assertTrue(b.left.isFinite() && b.top.isFinite() && b.right.isFinite() && b.bottom.isFinite())
         assertTrue(b.right >= b.left && b.bottom >= b.top)
     }
+
+    @Test
+    fun slightlyOpenHandDrawnCircleStillRecognizesAsCircleWithArrow() {
+        // Real finger circle covering ~310 degrees (stops slightly before start point)
+        val cx = 500f
+        val cy = 900f
+        val r = 120f
+        val pts = (0..22).map { i ->
+            val angle = (2.0 * Math.PI * (310.0 / 360.0) * i / 22.0)
+            StrokePoint(
+                x = cx + (r * kotlin.math.cos(angle)).toFloat(),
+                y = cy + (r * kotlin.math.sin(angle)).toFloat(),
+                timeMs = i * 16L
+            )
+        }
+        val shape = SmartGestureClassifier.classify(
+            points = pts,
+            screenWidth = screenW,
+            screenHeight = screenH,
+            density = density,
+            autoAttachArrowToCircle = true
+        )
+        assertTrue("Expected CircleWithArrow for 310-deg hand circle, got $shape", shape is RecognizedShape.CircleWithArrow)
+    }
 }

@@ -71,6 +71,13 @@ class AnnotationStateController {
         }
     }
 
+    fun cancelQuickExit() {
+        for (entry in entries) {
+            entry.quickExitStartMs = null
+            entry.quickExitStartAlpha = 1f
+        }
+    }
+
     fun tick(nowMs: Long): List<RenderableAnnotation> {
         val active = ArrayList<RenderableAnnotation>(entries.size)
         val iterator = entries.iterator()

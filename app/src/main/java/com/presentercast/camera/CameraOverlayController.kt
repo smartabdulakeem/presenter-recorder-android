@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.DisplayMetrics
+import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Gravity
@@ -337,6 +338,8 @@ class CameraOverlayController(
     private val _isEnabled = MutableStateFlow(false)
     val isEnabled: StateFlow<Boolean> = _isEnabled.asStateFlow()
 
+    var onCameraError: ((String) -> Unit)? = null
+
     private val pipeline = SegmentationPipeline(
         gpuFactory = { MediaPipeMaskSegmenter(appContext, MediaPipeMaskSegmenter.DEFAULT_MODEL_ASSET_PATH, useGpu = true) },
         cpuFactory = { MediaPipeMaskSegmenter(appContext, MediaPipeMaskSegmenter.DEFAULT_MODEL_ASSET_PATH, useGpu = false) }
@@ -442,6 +445,24 @@ class CameraOverlayController(
             val view = overlayView ?: return@runOnMain
             clampWindowPositionToScreen()
             view.post { clampWindowPositionToScreen() }
+        }
+    }
+
+    fun raiseWindowToTop() {
+        runOnMain {
+            if (!_isEnabled.value) return@runOnMain
+            val view = overlayView ?: return@runOnMain
+            val params = layoutParams ?: return@runOnMain
+            if (!view.isAttachedToWindow) return@runOnMain
+            try {
+                windowManager.removeViewImmediate(view)
+            } catch (_: Throwable) {
+                runCatching { windowManager.removeView(view) }
+            }
+            val reAdded = runCatching { windowManager.addView(view, params) }.isSuccess
+            if (!reAdded) {
+                disable()
+            }
         }
     }
 
@@ -562,7 +583,10 @@ class CameraOverlayController(
                 if (gen != sessionGeneration.get() || !_isEnabled.value) return@addListener
                 val provider = try {
                     providerFuture.get()
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    Log.e(TAG, "ProcessCameraProvider init failed", t)
+                    onCameraError?.invoke("Camera unavailable: ${t.message ?: "init failed"}")
+                    disable()
                     null
                 } ?: return@addListener
                 cameraProvider = provider
@@ -638,32 +662,55 @@ class CameraOverlayController(
             )
             .build()
 
-        val analysisBuilder = ImageAnalysis.Builder()
-            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .setResolutionSelector(resolutionSelector)
+        fun buildAnalysis(applyFpsRange: Boolean): ImageAnalysis {
+            val analysisBuilder = ImageAnalysis.Builder()
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setResolutionSelector(resolutionSelector)
 
-        val fpsRange = resolveSupportedFpsRange(provider, selector, currentState.fpsCap)
-        if (fpsRange != null) {
-            Camera2Interop.Extender(analysisBuilder)
-                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
-        }
-
-        val analysis = analysisBuilder.build().apply {
-            setAnalyzer(executor) { imageProxy ->
-                analyzeFrame(imageProxy, expectedGeneration)
+            if (applyFpsRange) {
+                val fpsRange = resolveSupportedFpsRange(provider, selector, currentState.fpsCap)
+                if (fpsRange != null) {
+                    Camera2Interop.Extender(analysisBuilder)
+                        .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                }
+            }
+            return analysisBuilder.build().apply {
+                setAnalyzer(executor) { imageProxy ->
+                    analyzeFrame(imageProxy, expectedGeneration)
+                }
             }
         }
 
-        try {
-            provider.unbindAll()
-            val camera = provider.bindToLifecycle(owner, selector, analysis)
+        val bound = tryBind(provider, owner, selector, buildAnalysis(applyFpsRange = true))
+            ?: tryBind(provider, owner, selector, buildAnalysis(applyFpsRange = false))
+
+        if (bound != null) {
+            val (camera, analysis) = bound
             imageAnalysis = analysis
             boundCamera = camera
             applyCameraControls(camera)
-        } catch (_: Throwable) {
+        } else {
             imageAnalysis = null
             boundCamera = null
+            onCameraError?.invoke("Could not open camera — check Camera permission or close other camera apps")
+            disable()
+        }
+    }
+
+    private fun tryBind(
+        provider: ProcessCameraProvider,
+        owner: LifecycleOwner,
+        selector: CameraSelector,
+        analysis: ImageAnalysis
+    ): Pair<Camera, ImageAnalysis>? {
+        return try {
+            provider.unbindAll()
+            val camera = provider.bindToLifecycle(owner, selector, analysis)
+            camera to analysis
+        } catch (t: Throwable) {
+            Log.e(TAG, "CameraX bindToLifecycle failed", t)
+            null
         }
     }
 
@@ -912,5 +959,9 @@ class CameraOverlayController(
 
     private fun runOnMain(block: () -> Unit) {
         mainHandler.post(block)
+    }
+
+    companion object {
+        private const val TAG = "PresenterCast-Camera"
     }
 }

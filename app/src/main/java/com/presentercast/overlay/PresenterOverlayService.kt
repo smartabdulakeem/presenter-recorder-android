@@ -114,7 +114,17 @@ class PresenterOverlayService : Service() {
         super.onCreate()
         windowManager = getSystemService(WindowManager::class.java)
         dependencies = coordinatorProvider?.invoke() ?: createFallbackDependencies()
-        cameraOverlayController = CameraOverlayController(this, windowManager)
+        cameraOverlayController = CameraOverlayController(this, windowManager).apply {
+            onCameraError = { message ->
+                mainHandler.post {
+                    Toast.makeText(this@PresenterOverlayService, message, Toast.LENGTH_SHORT).show()
+                    if (foregroundCameraActive && _isRunning.value) {
+                        tryStartForeground(includeCamera = false)
+                    }
+                    pushEdgePillUiState()
+                }
+            }
+        }
 
         sessionCoordinator = OverlaySessionCoordinator(
             onPauseRecording = {
@@ -196,6 +206,13 @@ class PresenterOverlayService : Service() {
                 } else {
                     shutdownOverlayAndStopSelf()
                 }
+            }
+
+            ACTION_ENABLE_CAMERA -> {
+                if (!ensureOverlayPermissionOrStop()) return START_NOT_STICKY
+                ensureStarted()
+                enableCameraOverlay()
+                pushEdgePillUiState()
             }
 
             else -> {
@@ -312,7 +329,9 @@ class PresenterOverlayService : Service() {
                     tryStartForeground(includeCamera = false)
                 }
                 if (uiState.annotateMode && uiState.canvasWindowAttached) {
-                    attachOrShowCanvasWindow()
+                    if (annotationOverlayView == null || annotationOverlayView?.isQuickExiting == true) {
+                        attachOrShowCanvasWindow()
+                    }
                 }
                 annotationOverlayView?.setActiveTool(uiState.activeTool)
                 annotationOverlayView?.setPinnedMode(uiState.pinnedMode)
@@ -340,12 +359,11 @@ class PresenterOverlayService : Service() {
             }
 
             onPillLongPressed = {
-                if (sessionCoordinator.state.value.annotateMode) {
-                    sessionCoordinator.exitAnnotateMode()
-                } else {
-                    attachOrShowCanvasWindow()
-                    sessionCoordinator.enterAnnotateMode()
-                }
+                toggleAnnotateModeFromOverlay()
+            }
+
+            onQuickDrawTapped = {
+                toggleAnnotateModeFromOverlay()
             }
 
             onDragDelta = { dx, dy ->
@@ -426,6 +444,13 @@ class PresenterOverlayService : Service() {
 
             onToolSelected = { tool ->
                 sessionCoordinator.selectTool(tool)
+                if (sessionCoordinator.state.value.quickBarOpen) {
+                    sessionCoordinator.closeQuickBar()
+                }
+                if (!sessionCoordinator.state.value.annotateMode) {
+                    attachOrShowCanvasWindow()
+                    sessionCoordinator.enterAnnotateMode()
+                }
             }
 
             onPinModeToggled = { pinned ->
@@ -666,15 +691,31 @@ class PresenterOverlayService : Service() {
         runCatching { windowManager.updateViewLayout(view, params) }
     }
 
+    private fun toggleAnnotateModeFromOverlay() {
+        val state = sessionCoordinator.state.value
+        if (state.quickBarOpen) sessionCoordinator.closeQuickBar()
+        if (state.deckDrawerOpen) sessionCoordinator.closeDeckDrawer()
+        if (state.annotateMode) {
+            sessionCoordinator.exitAnnotateMode()
+        } else {
+            attachOrShowCanvasWindow()
+            sessionCoordinator.enterAnnotateMode()
+        }
+    }
+
     private fun attachOrShowCanvasWindow() {
         val existing = annotationOverlayView
         val existingParams = annotationParams
         if (existing != null && existingParams != null) {
-            existing.cancelQuickExit()
-            existingParams.alpha = 1.0f
-            existingParams.flags = existingParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-            runCatching { windowManager.updateViewLayout(existing, existingParams) }
-            raiseEdgePillToTop()
+            if (existing.isQuickExiting) {
+                existing.cancelQuickExit()
+                existingParams.alpha = 1.0f
+                existingParams.flags = existingParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                runCatching { windowManager.updateViewLayout(existing, existingParams) }
+                existing.showDrawModeHint()
+                cameraOverlayController.raiseWindowToTop()
+                raiseEdgePillToTop()
+            }
             return
         }
 
@@ -693,6 +734,13 @@ class PresenterOverlayService : Service() {
             }
             onToolSelected = { tool ->
                 sessionCoordinator.selectTool(tool)
+                if (sessionCoordinator.state.value.quickBarOpen) {
+                    sessionCoordinator.closeQuickBar()
+                }
+                if (!sessionCoordinator.state.value.annotateMode) {
+                    attachOrShowCanvasWindow()
+                    sessionCoordinator.enterAnnotateMode()
+                }
             }
             onShapeCommitted = { shape, _ ->
                 if (latestSettings.gestureSnapSfxEnabled && shape !is RecognizedShape.FreehandStroke) {
@@ -725,6 +773,8 @@ class PresenterOverlayService : Service() {
         if (added) {
             annotationOverlayView = canvasView
             annotationParams = params
+            canvasView.showDrawModeHint()
+            cameraOverlayController.raiseWindowToTop()
             raiseEdgePillToTop()
         }
     }
@@ -919,18 +969,23 @@ class PresenterOverlayService : Service() {
 
     private fun enableCameraOverlay() {
         if (!hasCameraPermission()) {
-            Toast.makeText(
-                this,
-                "Grant Camera permission in PresenterCast Home first",
-                Toast.LENGTH_SHORT
-            ).show()
+            val state = sessionCoordinator.state.value
+            if (state.quickBarOpen) sessionCoordinator.closeQuickBar()
+            runCatching { startActivity(CameraPermissionActivity.createIntent(this)) }
+                .onFailure {
+                    Toast.makeText(
+                        this,
+                        "Grant Camera permission in PresenterCast Home first",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             return
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (!tryStartForeground(includeCamera = true)) {
                 Toast.makeText(
                     this,
-                    "Grant Camera permission in PresenterCast Home first",
+                    "Could not start camera service — grant Camera permission in App Info",
                     Toast.LENGTH_SHORT
                 ).show()
                 return
@@ -1023,16 +1078,10 @@ class PresenterOverlayService : Service() {
     }
 
     private fun tryStartForeground(includeCamera: Boolean): Boolean {
-        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            if (includeCamera) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            }
-        } else {
-            0
-        }
+        val fgsType = OverlayFgsTypeResolver.resolve(
+            sdkInt = Build.VERSION.SDK_INT,
+            includeCamera = includeCamera
+        )
         return try {
             ServiceCompat.startForeground(
                 this,
@@ -1147,6 +1196,7 @@ class PresenterOverlayService : Service() {
         private const val ACTION_TOGGLE_ANNOTATE = "com.presentercast.overlay.action.TOGGLE_ANNOTATE"
         private const val ACTION_POP_LIVE_CALLOUT = "com.presentercast.overlay.action.POP_LIVE_CALLOUT"
         private const val ACTION_LIVE_WRITER_CLOSED = "com.presentercast.overlay.action.LIVE_WRITER_CLOSED"
+        private const val ACTION_ENABLE_CAMERA = "com.presentercast.overlay.action.ENABLE_CAMERA"
 
         private const val EXTRA_CALLOUT_TEXT = "extra_callout_text"
         private const val EXTRA_SAVE_TO_DECK_ID = "extra_save_to_deck_id"
@@ -1184,6 +1234,11 @@ class PresenterOverlayService : Service() {
         fun liveWriterClosedIntent(context: Context): Intent =
             Intent(context, PresenterOverlayService::class.java).apply {
                 action = ACTION_LIVE_WRITER_CLOSED
+            }
+
+        fun enableCameraIntent(context: Context): Intent =
+            Intent(context, PresenterOverlayService::class.java).apply {
+                action = ACTION_ENABLE_CAMERA
             }
 
         private fun toggleAnnotateIntent(context: Context): Intent =

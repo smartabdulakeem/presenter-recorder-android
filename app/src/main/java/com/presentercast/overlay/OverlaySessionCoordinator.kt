@@ -8,6 +8,22 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
+ * Pure-Kotlin Android foreground service type resolver for [PresenterOverlayService].
+ * Android 11-13 (API 30-33) already require `FOREGROUND_SERVICE_TYPE_CAMERA` for background
+ * camera access; Android 14+ (API 34+) additionally requires `FOREGROUND_SERVICE_TYPE_SPECIAL_USE`.
+ */
+object OverlayFgsTypeResolver {
+    const val FGS_TYPE_CAMERA: Int = 64 // ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+    const val FGS_TYPE_SPECIAL_USE: Int = 1073741824 // ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+
+    fun resolve(sdkInt: Int, includeCamera: Boolean): Int = when {
+        sdkInt >= 34 -> if (includeCamera) FGS_TYPE_SPECIAL_USE or FGS_TYPE_CAMERA else FGS_TYPE_SPECIAL_USE
+        sdkInt >= 30 -> if (includeCamera) FGS_TYPE_CAMERA else 0
+        else -> 0
+    }
+}
+
+/**
  * Immutable UI and session state for [PresenterOverlayService] and its multi-window overlays.
  */
 data class OverlayUiState(

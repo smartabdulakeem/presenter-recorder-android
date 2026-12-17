@@ -67,6 +67,10 @@ class AnnotationOverlayView @JvmOverloads constructor(
     private var toolTrayExpanded: Boolean = false
 
     private var quickExitToken = 0
+    val isQuickExiting: Boolean
+        get() = canvasView.quickExiting
+
+    private val drawHintBanner: TextView
 
     init {
         setBackgroundColor(Color.TRANSPARENT)
@@ -162,12 +166,35 @@ class AnnotationOverlayView @JvmOverloads constructor(
         }
         inlineToolTray.addView(trayRow)
 
+        drawHintBanner = TextView(context).apply {
+            text = "Draw Mode ON — Circle, Underline, or Arrow"
+            setTextColor(0xFFE0F2FE.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(12), dpToPx(5), dpToPx(12), dpToPx(5))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpToPxF(999f)
+                setColor(0xCC0369A1.toInt())
+            }
+            visibility = View.GONE
+        }
+
         controlBarContainer.addView(
             strip,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
+        )
+        controlBarContainer.addView(
+            drawHintBanner,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dpToPx(6)
+            }
         )
         controlBarContainer.addView(
             inlineToolTray,
@@ -238,16 +265,29 @@ class AnnotationOverlayView @JvmOverloads constructor(
         )
     }
 
+    fun showDrawModeHint() {
+        drawHintBanner.animate().cancel()
+        drawHintBanner.alpha = 1f
+        drawHintBanner.visibility = View.VISIBLE
+        drawHintBanner.animate()
+            .alpha(0f)
+            .setStartDelay(1400L)
+            .setDuration(300L)
+            .withEndAction { drawHintBanner.visibility = View.GONE }
+            .start()
+    }
+
     fun cancelQuickExit() {
         quickExitToken++
         controlBarContainer.animate().cancel()
         controlBarContainer.alpha = 1f
-        canvasView.clearQuickExitState()
+        canvasView.cancelQuickExitState()
     }
 
     override fun onDetachedFromWindow() {
         quickExitToken++
         controlBarContainer.animate().cancel()
+        drawHintBanner.animate().cancel()
         super.onDetachedFromWindow()
     }
 
@@ -318,7 +358,8 @@ class AnnotationOverlayView @JvmOverloads constructor(
         private var isDrawing = false
         private var rawPointerX = 0f
         private var rawPointerY = 0f
-        private var quickExiting = false
+        var quickExiting = false
+            private set
 
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -388,9 +429,9 @@ class AnnotationOverlayView @JvmOverloads constructor(
             postInvalidateOnAnimation()
         }
 
-        fun clearQuickExitState() {
+        fun cancelQuickExitState() {
             quickExiting = false
-            controller.clearAll()
+            controller.cancelQuickExit()
             invalidate()
         }
 
@@ -434,6 +475,8 @@ class AnnotationOverlayView @JvmOverloads constructor(
                     rawPointerY = event.y
                     val finalPt = trailFilter.advance(rawPointerX, rawPointerY, nowMs)
                     appendLivePointIfMoved(finalPt)
+                    // Ensure fast swipes/circles reach the true finger-up coordinate even with silky trail lag.
+                    appendLivePointIfMoved(StrokePoint(rawPointerX, rawPointerY, nowMs))
                     isDrawing = false
                     commitStroke(nowMs)
                     livePoints.clear()

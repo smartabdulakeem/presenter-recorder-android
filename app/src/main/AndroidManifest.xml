@@ -48,6 +48,13 @@
             android:theme="@style/Theme.PresenterCast.Transparent"
             android:windowSoftInputMode="stateVisible|adjustResize" />
 
+        <activity
+            android:name=".overlay.CameraPermissionActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.PresenterCast.Transparent" />
+
         <service
             android:name=".overlay.PresenterOverlayService"
             android:exported="false"

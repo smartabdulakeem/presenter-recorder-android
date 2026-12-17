@@ -204,6 +204,7 @@ class MainActivity : ComponentActivity() {
 
                     val missingRuntime = buildList {
                         if (!refreshed.hasRecordAudio) add(Manifest.permission.RECORD_AUDIO)
+                        if (!refreshed.hasCamera) add(Manifest.permission.CAMERA)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !refreshed.hasNotifications) {
                             add(Manifest.permission.POST_NOTIFICATIONS)
                         }

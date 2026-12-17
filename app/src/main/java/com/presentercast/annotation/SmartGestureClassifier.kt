@@ -58,9 +58,9 @@ object SmartGestureClassifier {
         val maxDim = max(bounds.width, bounds.height)
         val aspectRatio = if (maxDim > 0f) minDim / maxDim else 0f
 
-        val isClosed = closureDist <= max(0.35f * diag, 28f * safeDensity) &&
+        val isClosed = closureDist <= max(0.46f * diag, 42f * safeDensity) &&
             aspectRatio >= 0.25f &&
-            pathLength >= 2.0f * diag
+            pathLength >= 1.75f * diag
 
         if (isClosed) {
             if (isFourCornerBox(clean, diag, safeDensity)) {

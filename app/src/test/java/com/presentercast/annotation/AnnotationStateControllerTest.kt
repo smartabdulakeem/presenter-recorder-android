@@ -104,4 +104,25 @@ class AnnotationStateControllerTest {
         assertEquals(1, controller.nextStepNumber())
         assertEquals(2, controller.nextStepNumber())
     }
+
+    @Test
+    fun cancelQuickExitPreservesExistingAnnotationsInsteadOfWipingThem() {
+        val controller = AnnotationStateController()
+        controller.addShape(
+            shape = RecognizedShape.Underline(10f, 300f, 200f),
+            colorArgb = 0xFFFF3B30.toInt(),
+            strokeWidthPx = 8f,
+            nowMs = 1000L,
+            pinned = true,
+            holdSeconds = 2.0f
+        )
+
+        controller.beginQuickExit(nowMs = 1200L)
+        assertEquals(0.5f, controller.tick(1300L).single().alpha, 0.01f)
+
+        controller.cancelQuickExit()
+        val afterCancel = controller.tick(2000L)
+        assertEquals(1, afterCancel.size)
+        assertEquals(1.0f, afterCancel.single().alpha, 0.001f)
+    }
 }
