@@ -57,11 +57,9 @@ object ApkIntegrityChecker {
                 PackageManager.GET_SIGNING_CERTIFICATES
             )
             val signingInfo = pkgInfo.signingInfo ?: return@runCatching emptyList()
-            val signatures = if (signingInfo.hasMultipleSigners()) {
-                signingInfo.apkContentsSigners
-            } else {
-                signingInfo.signingCertificateHistory
-            }
+            val signatures = signingInfo.apkContentsSigners
+                ?.takeIf { it.isNotEmpty() }
+                ?: signingInfo.signingCertificateHistory
             signatures.orEmpty().map { sig -> sha256Hex(sig.toByteArray()) }
         }.getOrElse { emptyList() }
 

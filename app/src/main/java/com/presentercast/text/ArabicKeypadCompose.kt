@@ -149,6 +149,7 @@ fun ArabicKeypadPanel(
 
                 // 3 Arabic letter rows (all 28 letters + hamza/alef/ligature forms)
                 ArabicKeypadLayout.letterRows.forEach { rowKeys ->
+                    val isCompactRow = rowKeys.size >= 13
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -175,8 +176,12 @@ fun ArabicKeypadPanel(
                                     Text(
                                         text = key.label,
                                         fontFamily = arabicFontFamily,
-                                        fontSize = if (key.label.length > 1) 14.sp else 17.sp,
-                                        lineHeight = 24.sp,
+                                        fontSize = when {
+                                            key.label.length > 1 -> 13.5.sp
+                                            isCompactRow -> 15.5.sp
+                                            else -> 17.sp
+                                        },
+                                        lineHeight = 22.sp,
                                         maxLines = 1,
                                         softWrap = false,
                                         color = MaterialTheme.colorScheme.onSurface

@@ -4,6 +4,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Gavel
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -39,6 +41,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -55,6 +58,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -64,17 +68,22 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.presentercast.R
+import com.presentercast.security.AccessTier
 import com.presentercast.security.IntegrityStatus
 import com.presentercast.security.LegalPolicyContent
 import com.presentercast.security.LicenseVerificationResult
 import com.presentercast.security.ProEntitlements
 import com.presentercast.security.ProLicenseManager
 import com.presentercast.settings.AppSettings
+import kotlinx.coroutines.launch
 
 enum class LaunchGateStage {
     SPLASH,
@@ -156,49 +165,19 @@ fun SmartCastLaunchSplash(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(104.dp)
-                    .clip(RoundedCornerShape(28.dp))
-                    .background(
-                        Brush.linearGradient(
-                            colors = listOf(Color(0xFF1E3A8A), Color(0xFF2563EB))
-                        )
-                    ),
-                contentAlignment = Alignment.Center
+            Surface(
+                modifier = Modifier.size(112.dp),
+                shape = RoundedCornerShape(28.dp),
+                color = Color(0xFF0A1D4D),
+                border = BorderStroke(1.5.dp, BrandCyanGlow.copy(alpha = 0.7f)),
+                shadowElevation = 12.dp
             ) {
-                Surface(
-                    modifier = Modifier.size(88.dp),
-                    shape = RoundedCornerShape(22.dp),
-                    color = Color(0x22FFFFFF),
-                    border = BorderStroke(1.5.dp, BrandCyanGlow.copy(alpha = 0.65f))
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.Cast,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(44.dp)
-                        )
-                        Surface(
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(8.dp)
-                                .size(24.dp),
-                            shape = CircleShape,
-                            color = ProGold
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PlayArrow,
-                                    contentDescription = null,
-                                    tint = BrandNavyDeep,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                            }
-                        }
-                    }
-                }
+                Image(
+                    painter = painterResource(id = R.drawable.ic_smartcast_brand),
+                    contentDescription = "SmartCast SC Logo",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
             }
 
             Column(
@@ -566,16 +545,23 @@ fun AppLockScreen(
 fun ProActivationDialog(
     currentKey: String,
     entitlements: ProEntitlements,
-    onActivate: (String) -> LicenseVerificationResult,
+    onActivate: suspend (String) -> LicenseVerificationResult,
+    onBuyViaPaystack: () -> Unit,
     onClearKey: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val coroutineScope = rememberCoroutineScope()
     var keyDraft by remember(currentKey) { mutableStateOf(currentKey) }
+    var isVerifying by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var successMessage by remember { mutableStateOf<String?>(null) }
 
+    val isPaidPro = entitlements.accessTier == AccessTier.PAID_PRO
+    val isTrial = entitlements.accessTier == AccessTier.FREE_TRIAL
+    val trialText = ProLicenseManager.formatTrialRemaining(entitlements.trialRemainingMs)
+
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isVerifying) onDismiss() },
         title = {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -584,10 +570,14 @@ fun ProActivationDialog(
                 Icon(
                     imageVector = Icons.Rounded.WorkspacePremium,
                     contentDescription = null,
-                    tint = ProGold
+                    tint = if (isPaidPro) Color(0xFF10B981) else ProGold
                 )
                 Text(
-                    text = if (entitlements.isPro) "SmartCast Pro Active" else "Activate SmartCast Pro",
+                    text = when (entitlements.accessTier) {
+                        AccessTier.PAID_PRO -> "SmartCast Pro Active"
+                        AccessTier.FREE_TRIAL -> "3-Day Free Trial Active"
+                        AccessTier.FREE_EXPIRED -> "Upgrade to SmartCast Pro"
+                    },
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f)
                 )
@@ -602,14 +592,18 @@ fun ProActivationDialog(
             ) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = if (entitlements.isPro) {
-                        Color(0xFF064E3B).copy(alpha = 0.16f)
-                    } else {
-                        ProGold.copy(alpha = 0.14f)
+                    color = when (entitlements.accessTier) {
+                        AccessTier.PAID_PRO -> Color(0xFF064E3B).copy(alpha = 0.16f)
+                        AccessTier.FREE_TRIAL -> Color(0xFF0284C7).copy(alpha = 0.14f)
+                        AccessTier.FREE_EXPIRED -> ProGold.copy(alpha = 0.14f)
                     },
                     border = BorderStroke(
                         1.dp,
-                        if (entitlements.isPro) Color(0xFF10B981) else ProGold
+                        when (entitlements.accessTier) {
+                            AccessTier.PAID_PRO -> Color(0xFF10B981)
+                            AccessTier.FREE_TRIAL -> BrandCyanGlow
+                            AccessTier.FREE_EXPIRED -> ProGold
+                        }
                     )
                 ) {
                     Column(
@@ -619,10 +613,14 @@ fun ProActivationDialog(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            text = if (entitlements.isPro) {
-                                "All v1.1 Pro Creator Features Unlocked"
-                            } else {
-                                "What SmartCast Pro Unlocks (100% Offline):"
+                            text = when (entitlements.accessTier) {
+                                AccessTier.PAID_PRO -> if (entitlements.isCloudLicense) {
+                                    "Smart System Pro Key Verified (Cached Offline)"
+                                } else {
+                                    "Offline Pro Key Verified — Lifetime Access"
+                                }
+                                AccessTier.FREE_TRIAL -> "Free Trial · $trialText (Lifetime Pro: ${ProLicenseManager.PRO_PRICE_DISPLAY})"
+                                AccessTier.FREE_EXPIRED -> "3-Day Trial Ended · Lifetime Pro: ${ProLicenseManager.PRO_PRICE_DISPLAY}"
                             },
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold
@@ -639,21 +637,45 @@ fun ProActivationDialog(
                     }
                 }
 
+                if (!isPaidPro) {
+                    Button(
+                        onClick = onBuyViaPaystack,
+                        enabled = !isVerifying,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF16A34A),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.OpenInNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Buy Pro Key (${ProLicenseManager.PRO_PRICE_DISPLAY} · Paystack)",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
                 OutlinedTextField(
                     value = keyDraft,
                     onValueChange = {
                         keyDraft = it
                         errorMessage = null
                     },
+                    enabled = !isVerifying,
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("License key") },
-                    placeholder = { Text("SMARTCAST-PRO-XXXXXXXX-XXXXXXXX") },
+                    label = { Text("Smart System or Pro License Key") },
+                    placeholder = { Text("SC-PRO-3650D-XXXXXX") },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(
                         fontFamily = FontFamily.Monospace
                     ),
                     trailingIcon = {
-                        if (keyDraft.isNotEmpty()) {
+                        if (keyDraft.isNotEmpty() && !isVerifying) {
                             IconButton(onClick = {
                                 keyDraft = ""
                                 errorMessage = null
@@ -663,6 +685,23 @@ fun ProActivationDialog(
                         }
                     }
                 )
+
+                if (isVerifying) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Text(
+                            text = "Verifying key with Smart System…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
 
                 if (!errorMessage.isNullOrBlank()) {
                     Text(
@@ -682,7 +721,7 @@ fun ProActivationDialog(
                     )
                 }
 
-                if (entitlements.isPro || currentKey.isNotBlank()) {
+                if (isPaidPro || currentKey.isNotBlank()) {
                     OutlinedButton(
                         onClick = {
                             onClearKey()
@@ -690,6 +729,7 @@ fun ProActivationDialog(
                             errorMessage = null
                             successMessage = null
                         },
+                        enabled = !isVerifying,
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.outlinedButtonColors(
                             contentColor = MaterialTheme.colorScheme.error
@@ -703,25 +743,37 @@ fun ProActivationDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    when (val result = onActivate(keyDraft)) {
-                        is LicenseVerificationResult.Valid -> {
-                            keyDraft = result.normalizedKey
-                            errorMessage = null
-                            successMessage = "Verified & unlocked: ${result.normalizedKey}"
-                        }
-                        is LicenseVerificationResult.Invalid -> {
-                            successMessage = null
-                            errorMessage = result.reason
+                    if (isVerifying) return@Button
+                    isVerifying = true
+                    errorMessage = null
+                    successMessage = null
+                    coroutineScope.launch {
+                        val result = onActivate(keyDraft)
+                        isVerifying = false
+                        when (result) {
+                            is LicenseVerificationResult.Valid -> {
+                                keyDraft = result.normalizedKey
+                                errorMessage = null
+                                successMessage = if (result.isCloudKey) {
+                                    "Smart System Pro key verified & cached offline: ${result.normalizedKey}"
+                                } else {
+                                    "Offline Pro key verified & unlocked: ${result.normalizedKey}"
+                                }
+                            }
+                            is LicenseVerificationResult.Invalid -> {
+                                successMessage = null
+                                errorMessage = result.reason
+                            }
                         }
                     }
                 },
-                enabled = keyDraft.isNotBlank()
+                enabled = keyDraft.isNotBlank() && !isVerifying
             ) {
-                Text(if (entitlements.isPro) "Verify Key" else "Activate Key")
+                Text(if (isPaidPro) "Verify Key" else if (isTrial) "Activate Key" else "Unlock Pro")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, enabled = !isVerifying) {
                 Text(if (entitlements.isPro) "Done" else "Cancel")
             }
         }
@@ -767,11 +819,30 @@ fun LegalDocumentDialog(
 @Composable
 internal fun ProBadgePill(
     unlocked: Boolean = false,
+    accessTier: AccessTier = if (unlocked) AccessTier.PAID_PRO else AccessTier.FREE_EXPIRED,
+    trialRemainingMs: Long = 0L,
     modifier: Modifier = Modifier
 ) {
-    val bgColor = if (unlocked) Color(0xFF065F46) else ProGoldDark
-    val borderColor = if (unlocked) Color(0xFF10B981) else ProGold
-    val textColor = if (unlocked) Color(0xFFD1FAE5) else ProGoldText
+    val (label, bgColor, borderColor, textColor) = when (accessTier) {
+        AccessTier.PAID_PRO -> Quad(
+            "PRO ACTIVE",
+            Color(0xFF065F46),
+            Color(0xFF10B981),
+            Color(0xFFD1FAE5)
+        )
+        AccessTier.FREE_TRIAL -> Quad(
+            if (trialRemainingMs > 0L) "TRIAL · ${ProLicenseManager.formatTrialRemaining(trialRemainingMs)}" else "FREE TRIAL",
+            Color(0xFF0C4A6E),
+            BrandCyanGlow,
+            Color(0xFFE0F2FE)
+        )
+        AccessTier.FREE_EXPIRED -> Quad(
+            "PRO",
+            ProGoldDark,
+            ProGold,
+            ProGoldText
+        )
+    }
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(999.dp),
@@ -779,7 +850,7 @@ internal fun ProBadgePill(
         border = BorderStroke(1.dp, borderColor)
     ) {
         Text(
-            text = if (unlocked) "PRO ACTIVE" else "PRO",
+            text = label,
             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.ExtraBold,

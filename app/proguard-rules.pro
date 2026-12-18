@@ -1,7 +1,7 @@
 # PresenterCast Android R8 / ProGuard Keep Rules
 
 # Keep kotlinx.serialization generated serializers & companion objects
--keepattributes *Annotation*, InnerClasses
+-keepattributes *Annotation*, InnerClasses, Signature
 -dontnote kotlinx.serialization.AnnotationsKt
 -keepclassmembers class kotlinx.serialization.json.** {
     *** Companion;

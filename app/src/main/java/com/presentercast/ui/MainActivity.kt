@@ -63,9 +63,11 @@ import com.presentercast.R
 import com.presentercast.overlay.PresenterOverlayService
 import com.presentercast.recording.RecordingService
 import com.presentercast.security.ApkIntegrityChecker
+import com.presentercast.security.CloudLicenseResult
 import com.presentercast.security.LegalPolicyContent
 import com.presentercast.security.LicenseVerificationResult
 import com.presentercast.security.ProLicenseManager
+import com.presentercast.security.SmartSystemLicenseClient
 import com.presentercast.settings.AppSettings
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -114,9 +116,41 @@ data class PermissionStatus(
 
 class MainActivity : FragmentActivity() {
 
+    private var activeBiometricPrompt: BiometricPrompt? = null
+    private var activeBiometricOnSuccess: (() -> Unit)? = null
+    private var activeBiometricOnFailure: ((String) -> Unit)? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+
+        // Always construct BiometricPrompt unconditionally in onCreate so screen rotation
+        // while the system biometric/PIN dialog is visible rebinds safely to the new Activity.
+        activeBiometricPrompt = BiometricPrompt(
+            this,
+            ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    activeBiometricOnSuccess?.invoke()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    val cancelled = errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                        errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
+                        errorCode == BiometricPrompt.ERROR_CANCELED
+                    val message = if (cancelled) {
+                        "Authentication cancelled. Tap Unlock to try again."
+                    } else {
+                        errString.toString()
+                    }
+                    activeBiometricOnFailure?.invoke(message)
+                }
+
+                override fun onAuthenticationFailed() {
+                    activeBiometricOnFailure?.invoke("Biometric not recognized. Try again.")
+                }
+            }
+        )
 
         val container = (applicationContext as PresenterCastApp).container
 
@@ -155,7 +189,22 @@ class MainActivity : FragmentActivity() {
                     }
                 }
                 val settings = loadedSettings ?: AppSettings()
-                val entitlements = remember(settings.proLicenseKey) {
+                // Stamp firstLaunchEpochMs once on first launch so the 3-day free trial starts cleanly
+                LaunchedEffect(loadedSettings) {
+                    val current = loadedSettings
+                    if (current != null && current.firstLaunchEpochMs == 0L) {
+                        val nowMs = System.currentTimeMillis()
+                        container.settingsRepository.update {
+                            if (it.firstLaunchEpochMs == 0L) it.copy(firstLaunchEpochMs = nowMs) else it
+                        }
+                    }
+                }
+                val entitlements = remember(
+                    settings.proLicenseKey,
+                    settings.cachedCloudLicenseKey,
+                    settings.cachedCloudExpiresAtEpochMs,
+                    settings.firstLaunchEpochMs
+                ) {
                     ProLicenseManager.resolveEntitlements(settings)
                 }
                 val integrityStatus = remember {
@@ -205,6 +254,20 @@ class MainActivity : FragmentActivity() {
                             appLockError = message
                         }
                     )
+                }
+
+                // Rebind latest biometric callbacks on every recomposition/rotation so in-flight prompts succeed cleanly
+                DisposableEffect(gateStage) {
+                    if (gateStage == LaunchGateStage.APP_LOCK) {
+                        activeBiometricOnSuccess = {
+                            appLockError = null
+                            isUnlockedThisSession = true
+                        }
+                        activeBiometricOnFailure = { message ->
+                            appLockError = message
+                        }
+                    }
+                    onDispose { }
                 }
 
                 LaunchedEffect(gateStage) {
@@ -486,25 +549,58 @@ class MainActivity : FragmentActivity() {
                         }
 
                         if (showProDialog) {
+                            val activeDisplayKey = settings.cachedCloudLicenseKey.ifBlank { settings.proLicenseKey }
                             ProActivationDialog(
-                                currentKey = settings.proLicenseKey,
+                                currentKey = activeDisplayKey,
                                 entitlements = entitlements,
                                 onActivate = { rawKey ->
-                                    val result = ProLicenseManager.verifyKey(rawKey)
-                                    if (result is LicenseVerificationResult.Valid) {
-                                        coroutineScope.launch {
-                                            container.settingsRepository.update {
-                                                it.copy(proLicenseKey = result.normalizedKey)
+                                    // 1. Check offline SMARTCAST-PRO-... HMAC key first (instant)
+                                    val offlineResult = ProLicenseManager.verifyKey(rawKey)
+                                    if (offlineResult is LicenseVerificationResult.Valid) {
+                                        container.settingsRepository.update {
+                                            it.copy(
+                                                proLicenseKey = offlineResult.normalizedKey,
+                                                cachedCloudLicenseKey = "",
+                                                cachedCloudExpiresAtEpochMs = 0L
+                                            )
+                                        }
+                                        offlineResult
+                                    } else if (SmartSystemLicenseClient.looksLikeSmartSystemKey(rawKey)) {
+                                        // 2. Verify Smart System / Paystack key (SC-PRO-... or SS-... master pass)
+                                        when (val cloud = SmartSystemLicenseClient.verifyCloudKey(rawKey)) {
+                                            is CloudLicenseResult.Valid -> {
+                                                container.settingsRepository.update {
+                                                    it.copy(
+                                                        proLicenseKey = cloud.normalizedKey,
+                                                        cachedCloudLicenseKey = cloud.normalizedKey,
+                                                        cachedCloudExpiresAtEpochMs = cloud.expiresAtEpochMs
+                                                    )
+                                                }
+                                                LicenseVerificationResult.Valid(
+                                                    normalizedKey = cloud.normalizedKey,
+                                                    payload = cloud.tier,
+                                                    isCloudKey = true,
+                                                    expiresAtEpochMs = cloud.expiresAtEpochMs
+                                                )
+                                            }
+                                            is CloudLicenseResult.Invalid -> {
+                                                LicenseVerificationResult.Invalid(cloud.reason)
                                             }
                                         }
+                                    } else {
+                                        LicenseVerificationResult.Invalid(
+                                            "Enter a valid Smart System key (SC-PRO-3650D-XXXXXX) or offline Pro key (SMARTCAST-PRO-...)."
+                                        )
                                     }
-                                    result
+                                },
+                                onBuyViaPaystack = {
+                                    openExternalUrl(context, ProLicenseManager.PAYSTACK_PURCHASE_URL) {
+                                        showSnackbar(it)
+                                    }
                                 },
                                 onClearKey = {
                                     coroutineScope.launch {
-                                        container.settingsRepository.update {
-                                            it.copy(proLicenseKey = "", appLockEnabled = false)
-                                        }
+                                        container.settingsRepository.update { it.resetProOnlyFields() }
                                     }
                                     showSnackbar("Pro license key cleared.")
                                 },
@@ -535,28 +631,8 @@ class MainActivity : FragmentActivity() {
             onFailureMessage("No device biometric or screen lock configured.")
             return
         }
-        val executor = ContextCompat.getMainExecutor(this)
-        val callback = object : BiometricPrompt.AuthenticationCallback() {
-            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                onSuccess()
-            }
-
-            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                val cancelled = errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
-                    errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
-                    errorCode == BiometricPrompt.ERROR_CANCELED
-                if (cancelled) {
-                    onFailureMessage("Authentication cancelled. Tap Unlock to try again.")
-                } else {
-                    onFailureMessage(errString.toString())
-                }
-            }
-
-            override fun onAuthenticationFailed() {
-                onFailureMessage("Biometric not recognized. Try again.")
-            }
-        }
-        val prompt = BiometricPrompt(this, executor, callback)
+        activeBiometricOnSuccess = onSuccess
+        activeBiometricOnFailure = onFailureMessage
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
             .setTitle(title)
             .setSubtitle(subtitle)
@@ -565,7 +641,16 @@ class MainActivity : FragmentActivity() {
                     BiometricManager.Authenticators.DEVICE_CREDENTIAL
             )
             .build()
-        prompt.authenticate(promptInfo)
+        activeBiometricPrompt?.authenticate(promptInfo)
+    }
+}
+
+private fun openExternalUrl(context: Context, url: String, onError: (String) -> Unit) {
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+        if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(intent) }.onFailure {
+        onError("Unable to open browser for checkout.")
     }
 }
 

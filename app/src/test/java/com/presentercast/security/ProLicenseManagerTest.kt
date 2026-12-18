@@ -149,4 +149,132 @@ class ProLicenseManagerTest {
             ApkIntegrityChecker.verifySigningCertificate("   ", isDebugBuild = false)
         )
     }
+
+    @Test
+    fun threeDayFreeTrialUnlocksProAndExpiresAfter72HoursWithRollbackGuard() {
+        val t0 = 1_760_000_000_000L
+        val settings = AppSettings(firstLaunchEpochMs = t0)
+
+        // Immediately after install -> active 3-day trial
+        val startEnt = ProLicenseManager.resolveEntitlements(settings, nowEpochMs = t0 + 1_000L)
+        assertTrue(startEnt.isPro)
+        assertEquals(AccessTier.FREE_TRIAL, startEnt.accessTier)
+        assertTrue(startEnt.canUseReactionCamera)
+        assertTrue(startEnt.canUseAiBackgroundRemoval)
+        assertTrue(startEnt.canUseAdvancedTextAnimations)
+        assertTrue(startEnt.canUseTajweedGoldTheme)
+        assertTrue(startEnt.canUseAppLock)
+        assertTrue(startEnt.trialRemainingMs > 0L)
+
+        // 1 millisecond before 72h -> still active
+        val nearEndEnt = ProLicenseManager.resolveEntitlements(
+            settings,
+            nowEpochMs = t0 + ProLicenseManager.TRIAL_DURATION_MS - 1L
+        )
+        assertTrue(nearEndEnt.isPro)
+        assertEquals(AccessTier.FREE_TRIAL, nearEndEnt.accessTier)
+
+        // Exactly at 72h -> expired
+        val expiredEnt = ProLicenseManager.resolveEntitlements(
+            settings,
+            nowEpochMs = t0 + ProLicenseManager.TRIAL_DURATION_MS
+        )
+        assertFalse(expiredEnt.isPro)
+        assertEquals(AccessTier.FREE_EXPIRED, expiredEnt.accessTier)
+        assertEquals(0L, expiredEnt.trialRemainingMs)
+
+        // Backward clock tampering (> 5 min before install) -> treated as expired
+        val rolledBackEnt = ProLicenseManager.resolveEntitlements(
+            settings,
+            nowEpochMs = t0 - 10L * 60L * 1000L
+        )
+        assertFalse(rolledBackEnt.isPro)
+        assertEquals(AccessTier.FREE_EXPIRED, rolledBackEnt.accessTier)
+    }
+
+    @Test
+    fun cachedSmartSystemCloudKeysUnlockLifetimeAndRespectExpiration() {
+        val now = 1_760_000_000_000L
+        val lifetimeSettings = AppSettings(
+            cachedCloudLicenseKey = "SC-PRO-3650D-7A9C4E",
+            cachedCloudExpiresAtEpochMs = 0L
+        )
+        val lifetimeEnt = ProLicenseManager.resolveEntitlements(lifetimeSettings, nowEpochMs = now)
+        assertTrue(lifetimeEnt.isPro)
+        assertEquals(AccessTier.PAID_PRO, lifetimeEnt.accessTier)
+        assertTrue(lifetimeEnt.isCloudLicense)
+
+        val validTimedSettings = AppSettings(
+            cachedCloudLicenseKey = "SC-PRO-30D-AABBCC",
+            cachedCloudExpiresAtEpochMs = now + 86_400_000L
+        )
+        assertTrue(ProLicenseManager.resolveEntitlements(validTimedSettings, nowEpochMs = now).isPro)
+
+        val expiredTimedSettings = AppSettings(
+            cachedCloudLicenseKey = "SC-PRO-30D-AABBCC",
+            cachedCloudExpiresAtEpochMs = now - 1_000L
+        )
+        assertFalse(ProLicenseManager.resolveEntitlements(expiredTimedSettings, nowEpochMs = now).isPro)
+    }
+
+    @Test
+    fun smartSystemFirestoreDocumentParserValidatesActiveRevokedExpiredWrongAppAndMasterPass() {
+        val now = 1_760_000_000_000L // 2025-10-10T...
+
+        val activeLifetimeJson = """
+            {
+              "name": "projects/the-reading-blueprints-3745d/databases/(default)/documents/smart_system_licenses/SC-PRO-3650D-7A9C4E",
+              "fields": {
+                "license_key": { "stringValue": "SC-PRO-3650D-7A9C4E" },
+                "app_id": { "stringValue": "smartcast" },
+                "status": { "stringValue": "active" },
+                "tier": { "stringValue": "pro" },
+                "recipient_name": { "stringValue": "Creator A" },
+                "expires_at": { "stringValue": "Lifetime" }
+              }
+            }
+        """.trimIndent()
+        val okLifetime = SmartSystemLicenseClient.parseFirestoreLicenseDocument(
+            activeLifetimeJson,
+            "sc-pro-3650d-7a9c4e",
+            nowEpochMs = now
+        )
+        assertTrue(okLifetime is CloudLicenseResult.Valid)
+        okLifetime as CloudLicenseResult.Valid
+        assertEquals("SC-PRO-3650D-7A9C4E", okLifetime.normalizedKey)
+        assertEquals(0L, okLifetime.expiresAtEpochMs)
+
+        val masterPassJson = """
+            {
+              "fields": {
+                "license_key": { "stringValue": "SS-PRO-60D-B712A4" },
+                "app_id": { "stringValue": "smartstudio" },
+                "status": { "stringValue": "active" },
+                "tier": { "stringValue": "pro" },
+                "expires_at": { "stringValue": "2027-01-06T01:30:54.985Z" }
+              }
+            }
+        """.trimIndent()
+        val okMaster = SmartSystemLicenseClient.parseFirestoreLicenseDocument(
+            masterPassJson,
+            "SS-PRO-60D-B712A4",
+            nowEpochMs = now
+        )
+        assertTrue("Studio Master Pass SS-* should unlock SmartCast", okMaster is CloudLicenseResult.Valid)
+
+        val revokedJson = activeLifetimeJson.replace("\"active\"", "\"revoked\"")
+        assertTrue(
+            SmartSystemLicenseClient.parseFirestoreLicenseDocument(revokedJson, "SC-PRO-3650D-7A9C4E", now) is CloudLicenseResult.Invalid
+        )
+
+        val wrongAppJson = activeLifetimeJson.replace("\"smartcast\"", "\"siteest\"")
+        assertTrue(
+            SmartSystemLicenseClient.parseFirestoreLicenseDocument(wrongAppJson, "SC-PRO-3650D-7A9C4E", now) is CloudLicenseResult.Invalid
+        )
+
+        val expiredJson = activeLifetimeJson.replace("\"Lifetime\"", "\"2020-01-01T00:00:00Z\"")
+        assertTrue(
+            SmartSystemLicenseClient.parseFirestoreLicenseDocument(expiredJson, "SC-PRO-3650D-7A9C4E", now) is CloudLicenseResult.Invalid
+        )
+    }
 }

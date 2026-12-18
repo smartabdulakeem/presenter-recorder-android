@@ -122,8 +122,31 @@ data class AppSettings(
     val cameraSplitFraction: Float = 0.45f,
     val termsAcceptedVersion: Int = 0,
     val appLockEnabled: Boolean = false,
-    val proLicenseKey: String = ""
+    val proLicenseKey: String = "",
+    val firstLaunchEpochMs: Long = 0L,
+    val cachedCloudLicenseKey: String = "",
+    val cachedCloudExpiresAtEpochMs: Long = 0L
 ) {
+    /**
+     * Clears any active Pro license (offline or Smart System cloud) and reverts Pro-only
+     * persisted preferences back to Free defaults so UI state stays synchronized.
+     */
+    fun resetProOnlyFields(): AppSettings = copy(
+        proLicenseKey = "",
+        cachedCloudLicenseKey = "",
+        cachedCloudExpiresAtEpochMs = 0L,
+        appLockEnabled = false,
+        cameraLayoutMode = CameraLayoutMode.BUBBLE,
+        cameraBackgroundMode = BackgroundMode.ORIGINAL,
+        defaultCardTheme = if (defaultCardTheme == CardTheme.TAJWEED_GOLD) {
+            CardTheme.DARK_GLASS
+        } else {
+            defaultCardTheme
+        },
+        defaultCalloutAnimation = CalloutAnimation.POP,
+        calloutLoopAnimation = false
+    )
+
     /**
      * Returns a copy whose numeric and discrete fields are clamped or snapped to valid spec bounds.
      */
@@ -138,7 +161,9 @@ data class AppSettings(
         edgePillOpacity = edgePillOpacity.clampFinite(0.2f, 1.0f, 0.65f),
         countdownSeconds = snapToNearest(countdownSeconds, ALLOWED_COUNTDOWN_SECONDS),
         cameraSplitFraction = cameraSplitFraction.clampFinite(0.30f, 0.65f, 0.45f),
-        termsAcceptedVersion = termsAcceptedVersion.coerceAtLeast(0)
+        termsAcceptedVersion = termsAcceptedVersion.coerceAtLeast(0),
+        firstLaunchEpochMs = firstLaunchEpochMs.coerceAtLeast(0L),
+        cachedCloudExpiresAtEpochMs = cachedCloudExpiresAtEpochMs.coerceAtLeast(0L)
     )
 
     companion object {

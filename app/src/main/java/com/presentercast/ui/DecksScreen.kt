@@ -71,14 +71,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.SpanStyle
@@ -833,6 +836,7 @@ private fun CardEditorDialog(
 ) {
     val context = LocalContext.current
     val view = LocalView.current
+    val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val textFocusRequester = remember { FocusRequester() }
 
@@ -866,6 +870,7 @@ private fun CardEditorDialog(
     }
     var showArabicKeypad by remember { mutableStateOf(false) }
     var pendingShowSystemIme by remember { mutableStateOf(false) }
+    var hasToggledKeypadMode by remember { mutableStateOf(false) }
     var useCustomHold by remember(existingCard) {
         mutableStateOf(existingCard?.holdSeconds != null)
     }
@@ -875,12 +880,20 @@ private fun CardEditorDialog(
 
     LaunchedEffect(showArabicKeypad, pendingShowSystemIme) {
         if (showArabicKeypad) {
+            hasToggledKeypadMode = true
             keyboardController?.hide()
             val imm = context.getSystemService(InputMethodManager::class.java)
             imm?.hideSoftInputFromWindow(view.windowToken, 0)
+            // Force-clear focus and wait one frame so Compose tears down any live OS IME
+            // PlatformTextInputSession before re-focusing under InterceptPlatformTextInput.
+            focusManager.clearFocus(force = true)
+            withFrameNanos { }
             textFocusRequester.requestFocus()
-        } else if (pendingShowSystemIme) {
+        } else if (pendingShowSystemIme || hasToggledKeypadMode) {
             pendingShowSystemIme = false
+            hasToggledKeypadMode = false
+            focusManager.clearFocus(force = true)
+            withFrameNanos { }
             textFocusRequester.requestFocus()
             keyboardController?.show()
         }
@@ -1085,7 +1098,14 @@ private fun CardEditorDialog(
                     OutlinedTextField(
                         value = badge,
                         onValueChange = { badge = it },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { state ->
+                                if (state.isFocused && showArabicKeypad) {
+                                    hasToggledKeypadMode = false
+                                    showArabicKeypad = false
+                                }
+                            },
                         label = { Text("Optional badge (e.g. Tip, Tajweed, ملاحظة)") },
                         singleLine = true,
                         textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Content)
@@ -1183,7 +1203,11 @@ private fun CardEditorDialog(
                             .fillMaxWidth()
                             .clickable {
                                 if (!entitlements.canUseAdvancedTextAnimations) {
-                                    onOpenProActivation()
+                                    if (loopAnimation) {
+                                        loopAnimation = false
+                                    } else {
+                                        onOpenProActivation()
+                                    }
                                 } else {
                                     loopAnimation = !loopAnimation
                                 }
@@ -1218,7 +1242,7 @@ private fun CardEditorDialog(
                         Switch(
                             checked = loopAnimation,
                             onCheckedChange = { checked ->
-                                if (!entitlements.canUseAdvancedTextAnimations) {
+                                if (!entitlements.canUseAdvancedTextAnimations && checked) {
                                     onOpenProActivation()
                                 } else {
                                     loopAnimation = checked

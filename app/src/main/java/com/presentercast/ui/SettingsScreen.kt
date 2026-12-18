@@ -75,8 +75,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.presentercast.security.AccessTier
 import com.presentercast.security.IntegrityStatus
 import com.presentercast.security.ProEntitlements
+import com.presentercast.security.ProLicenseManager
 import com.presentercast.settings.AppSettings
 import com.presentercast.settings.ArabicFontStyle
 import com.presentercast.settings.AudioMode
@@ -278,10 +280,19 @@ fun SettingsScreen(
                 ArabicFontPreviewBanner(fontStyle = settings.arabicFontStyle)
             }
 
+            val effectiveDefaultTheme = if (
+                settings.defaultCardTheme == CardTheme.TAJWEED_GOLD && !entitlements.canUseTajweedGoldTheme
+            ) CardTheme.DARK_GLASS else settings.defaultCardTheme
+            val effectiveDefaultAnim = if (entitlements.canUseAdvancedTextAnimations) {
+                settings.defaultCalloutAnimation
+            } else {
+                CalloutAnimation.POP
+            }
+
             ProSettingChoiceGroup(
                 label = "Default card theme",
                 options = CardTheme.entries,
-                selected = settings.defaultCardTheme,
+                selected = effectiveDefaultTheme,
                 labelFor = { it.displayLabel() },
                 isProOption = { it == CardTheme.TAJWEED_GOLD },
                 isProUnlocked = entitlements.canUseTajweedGoldTheme,
@@ -292,7 +303,7 @@ fun SettingsScreen(
             ProSettingChoiceGroup(
                 label = "Default Callout Animation",
                 options = CalloutAnimation.entries,
-                selected = settings.defaultCalloutAnimation,
+                selected = effectiveDefaultAnim,
                 labelFor = { it.displayLabel() },
                 isProOption = { it != CalloutAnimation.POP },
                 isProUnlocked = entitlements.canUseAdvancedTextAnimations,
@@ -406,10 +417,15 @@ fun SettingsScreen(
             expanded = expandCamera,
             onToggleExpand = { expandCamera = !expandCamera }
         ) {
+            val effectiveCameraLayout = if (entitlements.canUseReactionCamera) {
+                settings.cameraLayoutMode
+            } else {
+                CameraLayoutMode.BUBBLE
+            }
             ProSettingChoiceGroup(
                 label = "Camera Reaction Layout",
                 options = CameraLayoutMode.entries,
-                selected = settings.cameraLayoutMode,
+                selected = effectiveCameraLayout,
                 labelFor = { it.displayLabel() },
                 isProOption = { it != CameraLayoutMode.BUBBLE },
                 isProUnlocked = entitlements.canUseReactionCamera,
@@ -544,10 +560,15 @@ fun SettingsScreen(
                 onCommit = { text -> onUpdateSettings { it.copy(presenterLabel = text) } }
             )
 
+            val effectiveCameraBg = if (entitlements.canUseAiBackgroundRemoval) {
+                settings.cameraBackgroundMode
+            } else {
+                BackgroundMode.ORIGINAL
+            }
             ProSettingChoiceGroup(
                 label = "Background mode",
                 options = BackgroundMode.entries,
-                selected = settings.cameraBackgroundMode,
+                selected = effectiveCameraBg,
                 labelFor = { it.displayLabel() },
                 isProOption = { it != BackgroundMode.ORIGINAL },
                 isProUnlocked = entitlements.canUseAiBackgroundRemoval,
@@ -685,23 +706,32 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
+                            val activeKeyDisplay = settings.cachedCloudLicenseKey.ifBlank { settings.proLicenseKey }
                             Text(
-                                text = if (entitlements.isPro) "SmartCast Pro License" else "SmartCast Free Edition",
+                                text = when (entitlements.accessTier) {
+                                    AccessTier.PAID_PRO -> "SmartCast Pro License"
+                                    AccessTier.FREE_TRIAL -> "3-Day Free Trial (${ProLicenseManager.formatTrialRemaining(entitlements.trialRemainingMs)})"
+                                    AccessTier.FREE_EXPIRED -> "SmartCast Free Edition"
+                                },
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = if (entitlements.isPro) {
-                                    settings.proLicenseKey
-                                } else {
-                                    "Enter an offline SMARTCAST-PRO key to unlock Pro tools"
+                                text = when (entitlements.accessTier) {
+                                    AccessTier.PAID_PRO -> activeKeyDisplay
+                                    AccessTier.FREE_TRIAL -> "Upgrade anytime via Paystack (${ProLicenseManager.PRO_PRICE_DISPLAY} Lifetime) or enter a Smart System key"
+                                    AccessTier.FREE_EXPIRED -> "Pay ${ProLicenseManager.PRO_PRICE_DISPLAY} via Paystack or enter a Smart System SC-PRO key"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                fontFamily = if (entitlements.isPro) FontFamily.Monospace else null,
+                                fontFamily = if (entitlements.accessTier == AccessTier.PAID_PRO) FontFamily.Monospace else null,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        ProBadgePill(unlocked = entitlements.isPro)
+                        ProBadgePill(
+                            unlocked = entitlements.isPro,
+                            accessTier = entitlements.accessTier,
+                            trialRemainingMs = entitlements.trialRemainingMs
+                        )
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -711,12 +741,18 @@ fun SettingsScreen(
                             onClick = onOpenProActivation,
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text(if (entitlements.isPro) "Manage Key" else "Activate Pro Key")
+                            Text(
+                                when (entitlements.accessTier) {
+                                    AccessTier.PAID_PRO -> "Manage Key"
+                                    AccessTier.FREE_TRIAL -> "Buy / Activate (${ProLicenseManager.PRO_PRICE_DISPLAY})"
+                                    AccessTier.FREE_EXPIRED -> "Unlock Pro (${ProLicenseManager.PRO_PRICE_DISPLAY})"
+                                }
+                            )
                         }
-                        if (settings.proLicenseKey.isNotBlank()) {
+                        if (settings.proLicenseKey.isNotBlank() || settings.cachedCloudLicenseKey.isNotBlank()) {
                             OutlinedButton(
                                 onClick = {
-                                    onUpdateSettings { it.copy(proLicenseKey = "", appLockEnabled = false) }
+                                    onUpdateSettings { it.resetProOnlyFields() }
                                 },
                                 colors = ButtonDefaults.outlinedButtonColors(
                                     contentColor = MaterialTheme.colorScheme.error

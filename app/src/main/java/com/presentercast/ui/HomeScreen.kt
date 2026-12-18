@@ -65,8 +65,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.presentercast.decks.CalloutDeck
 import com.presentercast.recording.RecordingState
+import com.presentercast.security.AccessTier
 import com.presentercast.security.IntegrityStatus
 import com.presentercast.security.ProEntitlements
+import com.presentercast.security.ProLicenseManager
 import com.presentercast.settings.AppSettings
 import com.presentercast.settings.ArabicFontStyle
 import com.presentercast.settings.AudioMode
@@ -163,6 +165,7 @@ fun HomeScreen(
 
         SessionSummaryCard(
             settings = settings,
+            entitlements = entitlements,
             decks = decks,
             onNavigateToDecks = onNavigateToDecks,
             onNavigateToSettings = onNavigateToSettings
@@ -252,6 +255,8 @@ private fun HomeHeader(
         ) {
             ProBadgePill(
                 unlocked = entitlements.isPro,
+                accessTier = entitlements.accessTier,
+                trialRemainingMs = entitlements.trialRemainingMs,
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
                     .clickable(onClick = onOpenProActivation)
@@ -292,23 +297,27 @@ private fun SmartCastProStatusCard(
                         }
                     )
                     Text(
-                        text = if (entitlements.isPro) {
-                            "SmartCast Pro Active"
-                        } else {
-                            "SmartCast Pro Edition"
+                        text = when (entitlements.accessTier) {
+                            AccessTier.PAID_PRO -> "SmartCast Pro Active"
+                            AccessTier.FREE_TRIAL -> "3-Day Free Trial Active"
+                            AccessTier.FREE_EXPIRED -> "SmartCast Pro (${ProLicenseManager.PRO_PRICE_DISPLAY})"
                         },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
                 }
-                ProBadgePill(unlocked = entitlements.isPro)
+                ProBadgePill(
+                    unlocked = entitlements.isPro,
+                    accessTier = entitlements.accessTier,
+                    trialRemainingMs = entitlements.trialRemainingMs
+                )
             }
 
             Text(
-                text = if (entitlements.isPro) {
-                    "Offline license verified. Half-Screen Reaction Camera, AI Background Cutout, 6 Animated Callouts, Tajweed Gold & Biometric App Lock are unlocked."
-                } else {
-                    "Unlock Half-Screen Reaction Camera, AI Cutout/Blur, 6 Animated & Focus-Part Text Styles, Tajweed Gold & Biometric/PIN App Lock."
+                text = when (entitlements.accessTier) {
+                    AccessTier.PAID_PRO -> "Pro license verified. Half-Screen Reaction Camera, AI Background Cutout, 6 Animated Callouts, Tajweed Gold & Biometric App Lock are unlocked."
+                    AccessTier.FREE_TRIAL -> "All Pro creator features are unlocked free (${ProLicenseManager.formatTrialRemaining(entitlements.trialRemainingMs)}). Upgrade anytime via Paystack for ${ProLicenseManager.PRO_PRICE_DISPLAY} (Lifetime Smart System Key)."
+                    AccessTier.FREE_EXPIRED -> "Your 3-day free trial ended. Upgrade for ${ProLicenseManager.PRO_PRICE_DISPLAY} via Paystack to unlock Reaction Camera, AI Cutout, Animated Callouts, Tajweed Gold & Biometric Lock."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -320,13 +329,15 @@ private fun SmartCastProStatusCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 IntegrityBadgePill(status = integrityStatus)
-                if (entitlements.isPro) {
-                    OutlinedButton(onClick = onOpenProActivation) {
+                when (entitlements.accessTier) {
+                    AccessTier.PAID_PRO -> OutlinedButton(onClick = onOpenProActivation) {
                         Text("Manage Key")
                     }
-                } else {
-                    FilledTonalButton(onClick = onOpenProActivation) {
-                        Text("Activate Pro Key")
+                    AccessTier.FREE_TRIAL -> FilledTonalButton(onClick = onOpenProActivation) {
+                        Text("Upgrade · ${ProLicenseManager.PRO_PRICE_DISPLAY}")
+                    }
+                    AccessTier.FREE_EXPIRED -> FilledTonalButton(onClick = onOpenProActivation) {
+                        Text("Unlock Pro · ${ProLicenseManager.PRO_PRICE_DISPLAY}")
                     }
                 }
             }
@@ -727,12 +738,17 @@ private fun LastSavedRecordingCard(
 @Composable
 private fun SessionSummaryCard(
     settings: AppSettings,
+    entitlements: ProEntitlements,
     decks: List<CalloutDeck>,
     onNavigateToDecks: () -> Unit,
     onNavigateToSettings: () -> Unit
 ) {
     val totalCards = remember(decks) { decks.sumOf { it.cards.size } }
     val firstDeckTitle = decks.firstOrNull()?.title
+    val effectiveLayout = if (entitlements.canUseReactionCamera) settings.cameraLayoutMode else CameraLayoutMode.BUBBLE
+    val effectiveBg = if (entitlements.canUseAiBackgroundRemoval) settings.cameraBackgroundMode else BackgroundMode.ORIGINAL
+    val effectiveAnim = if (entitlements.canUseAdvancedTextAnimations) settings.defaultCalloutAnimation else CalloutAnimation.POP
+    val effectiveLoop = settings.calloutLoopAnimation && entitlements.canUseAdvancedTextAnimations
 
     OutlinedCard(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -781,11 +797,11 @@ private fun SessionSummaryCard(
             )
             SummaryLine(
                 label = "Camera Style",
-                value = "${if (settings.useFrontCamera) "Front" else "Back"} · ${settings.cameraLayoutMode.displayLabel()} · ${settings.cameraShape.displayLabel()} · ${settings.cameraBackgroundMode.displayLabel()}"
+                value = "${if (settings.useFrontCamera) "Front" else "Back"} · ${effectiveLayout.displayLabel()} · ${settings.cameraShape.displayLabel()} · ${effectiveBg.displayLabel()}"
             )
             SummaryLine(
                 label = "Text & Arabic",
-                value = "${settings.arabicFontStyle.displayLabel()} · ${settings.defaultCalloutAnimation.displayLabel()}${if (settings.calloutLoopAnimation) " ↻" else ""}"
+                value = "${settings.arabicFontStyle.displayLabel()} · ${effectiveAnim.displayLabel()}${if (effectiveLoop) " ↻" else ""}"
             )
         }
     }
