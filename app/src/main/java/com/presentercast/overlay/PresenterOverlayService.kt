@@ -29,6 +29,7 @@ import androidx.core.content.ContextCompat
 import com.presentercast.annotation.AnnotationTool
 import com.presentercast.annotation.RecognizedShape
 import com.presentercast.audio.AudioCaptureCoordinator
+import com.presentercast.camera.CameraLayoutGeometry
 import com.presentercast.camera.CameraOverlayController
 import com.presentercast.decks.CalloutCard
 import com.presentercast.decks.CalloutDeck
@@ -37,11 +38,16 @@ import com.presentercast.decks.toDeckValue
 import com.presentercast.recording.ProjectionConsentActivity
 import com.presentercast.recording.RecordingService
 import com.presentercast.recording.RecordingState
+import com.presentercast.security.ProLicenseManager
 import com.presentercast.settings.AppSettings
+import com.presentercast.settings.BackgroundMode
+import com.presentercast.settings.CalloutAnimation
+import com.presentercast.settings.CameraLayoutMode
 import com.presentercast.settings.CardPosition
 import com.presentercast.settings.EdgeSide
 import com.presentercast.settings.SettingsRepository
 import com.presentercast.settings.SfxStyle
+import com.presentercast.text.CalloutTextAnimator
 import java.io.File
 import java.time.Instant
 import java.util.UUID
@@ -124,6 +130,21 @@ class PresenterOverlayService : Service() {
                     pushEdgePillUiState()
                 }
             }
+            onSplitFractionChanged = { fraction ->
+                val clampedFraction = CameraLayoutGeometry.clampSplitFraction(fraction)
+                latestSettings = latestSettings.copy(cameraSplitFraction = clampedFraction)
+            }
+            onSplitDragFinished = { fraction ->
+                val clampedFraction = CameraLayoutGeometry.clampSplitFraction(fraction)
+                latestSettings = latestSettings.copy(cameraSplitFraction = clampedFraction)
+                updateCameraSetting { it.copy(cameraSplitFraction = clampedFraction) }
+            }
+            onLayoutModeToggled = { targetMode ->
+                applyCameraLayoutSelection(targetMode)
+            }
+            onWindowZOrderChanged = {
+                raiseEdgePillToTop()
+            }
         }
 
         sessionCoordinator = OverlaySessionCoordinator(
@@ -186,12 +207,27 @@ class PresenterOverlayService : Service() {
                 sessionCoordinator.closeLiveWriter()
 
                 if (text.isNotEmpty()) {
+                    val clamped = latestSettings.clamped()
+                    val entitlements = ProLicenseManager.resolveEntitlements(clamped)
+                    val effectiveTheme = CalloutTextAnimator.resolveEffectiveTheme(
+                        card = CalloutCard(id = "", text = text, theme = ""),
+                        settings = clamped,
+                        proUnlocked = entitlements.canUseTajweedGoldTheme
+                    )
+                    val effectiveAnimation = if (entitlements.canUseAdvancedTextAnimations) {
+                        clamped.defaultCalloutAnimation
+                    } else {
+                        CalloutAnimation.POP
+                    }
                     val card = CalloutCard(
                         id = UUID.randomUUID().toString(),
                         text = text,
-                        position = latestSettings.defaultCardPosition.toDeckValue(),
-                        theme = latestSettings.defaultCardTheme.toDeckValue(),
-                        holdSeconds = latestSettings.calloutHoldSeconds
+                        position = clamped.defaultCardPosition.toDeckValue(),
+                        theme = effectiveTheme.toDeckValue(),
+                        holdSeconds = clamped.calloutHoldSeconds,
+                        animation = effectiveAnimation.toDeckValue(),
+                        loopAnimation = clamped.calloutLoopAnimation &&
+                            entitlements.canUseAdvancedTextAnimations
                     )
                     if (saveToDeckId != null) {
                         persistCardToDeck(saveToDeckId, card)
@@ -282,7 +318,7 @@ class PresenterOverlayService : Service() {
                 annotationOverlayView?.updateSettings(clamped)
                 annotationOverlayView?.setPinnedMode(sessionCoordinator.state.value.pinnedMode)
                 if (cameraOverlayController.isEnabled.value) {
-                    cameraOverlayController.updateSettings(clamped)
+                    cameraOverlayController.updateSettings(resolveEffectiveCameraSettings(clamped))
                 }
                 if (sideChanged) {
                     snapEdgePillToSide(clamped.edgePillSide)
@@ -504,6 +540,10 @@ class PresenterOverlayService : Service() {
                 updateCameraSetting { it.copy(useFrontCamera = !it.useFrontCamera) }
             }
 
+            onCameraLayoutSelected = { mode ->
+                applyCameraLayoutSelection(mode)
+            }
+
             onCameraShapeSelected = { shape ->
                 updateCameraSetting { it.copy(cameraShape = shape) }
             }
@@ -517,7 +557,22 @@ class PresenterOverlayService : Service() {
             }
 
             onCameraBackgroundSelected = { mode ->
-                updateCameraSetting { it.copy(cameraBackgroundMode = mode) }
+                val entitlements = ProLicenseManager.resolveEntitlements(latestSettings)
+                if (mode != BackgroundMode.ORIGINAL && !entitlements.canUseAiBackgroundRemoval) {
+                    showProCameraRequiredToast()
+                    if (latestSettings.cameraBackgroundMode != BackgroundMode.ORIGINAL) {
+                        updateCameraSetting { it.copy(cameraBackgroundMode = BackgroundMode.ORIGINAL) }
+                    } else {
+                        pushEdgePillUiState()
+                    }
+                } else {
+                    latestSettings = latestSettings.copy(cameraBackgroundMode = mode)
+                    if (cameraOverlayController.isEnabled.value) {
+                        cameraOverlayController.updateSettings(resolveEffectiveCameraSettings(latestSettings))
+                    }
+                    updateCameraSetting { it.copy(cameraBackgroundMode = mode) }
+                    pushEdgePillUiState()
+                }
             }
         }
 
@@ -561,7 +616,7 @@ class PresenterOverlayService : Service() {
 
         view.updateState(
             uiState = uiState,
-            settings = latestSettings,
+            settings = resolveEffectiveCameraSettings(latestSettings),
             countdownRemaining = RecordingService.countdownRemaining.value,
             cameraEnabled = cameraOverlayController.isEnabled.value,
             decks = latestDecks,
@@ -888,7 +943,29 @@ class PresenterOverlayService : Service() {
 
     private fun popCalloutCard(card: CalloutCard) {
         val clamped = latestSettings.clamped()
-        val position = if (card.position.isNotBlank()) card.cardPosition else clamped.defaultCardPosition
+        val entitlements = ProLicenseManager.resolveEntitlements(clamped)
+        val effectiveAnimation = CalloutTextAnimator.resolveEffectiveAnimation(
+            card = card,
+            settings = clamped,
+            proUnlocked = entitlements.canUseAdvancedTextAnimations
+        )
+        val effectiveTheme = CalloutTextAnimator.resolveEffectiveTheme(
+            card = card,
+            settings = clamped,
+            proUnlocked = entitlements.canUseTajweedGoldTheme
+        )
+        val effectiveLoop = (card.loopAnimation || clamped.calloutLoopAnimation) &&
+            entitlements.canUseAdvancedTextAnimations
+        val effectiveCard = card.copy(
+            theme = effectiveTheme.toDeckValue(),
+            animation = effectiveAnimation.toDeckValue(),
+            loopAnimation = effectiveLoop
+        )
+        val position = if (effectiveCard.position.isNotBlank()) {
+            effectiveCard.cardPosition
+        } else {
+            clamped.defaultCardPosition
+        }
         val gravity = when (position) {
             CardPosition.TOP -> Gravity.TOP or Gravity.CENTER_HORIZONTAL
             CardPosition.CENTER -> Gravity.CENTER
@@ -915,7 +992,7 @@ class PresenterOverlayService : Service() {
             existingParams.y = yOffset
             existingParams.flags = flags
             runCatching { windowManager.updateViewLayout(existing, existingParams) }
-            existing.showCard(card, clamped)
+            existing.showCard(effectiveCard, clamped, entitlements)
         } else {
             val view = PopUpCalloutView(this).apply {
                 onDismissed = { detachPopUpCalloutImmediate() }
@@ -934,7 +1011,7 @@ class PresenterOverlayService : Service() {
             if (!added) return
             popUpCalloutView = view
             popUpCalloutParams = params
-            view.showCard(card, clamped)
+            view.showCard(effectiveCard, clamped, entitlements)
         }
 
         dependencies.audioCaptureCoordinator.triggerSfx(
@@ -955,6 +1032,50 @@ class PresenterOverlayService : Service() {
         } catch (_: Throwable) {
             runCatching { windowManager.removeView(view) }
         }
+    }
+
+    private fun applyCameraLayoutSelection(mode: CameraLayoutMode) {
+        val entitlements = ProLicenseManager.resolveEntitlements(latestSettings)
+        if (mode != CameraLayoutMode.BUBBLE && !entitlements.canUseReactionCamera) {
+            showProCameraRequiredToast()
+            if (latestSettings.cameraLayoutMode != CameraLayoutMode.BUBBLE) {
+                updateCameraSetting { it.copy(cameraLayoutMode = CameraLayoutMode.BUBBLE) }
+            } else {
+                pushEdgePillUiState()
+            }
+            return
+        }
+        latestSettings = latestSettings.copy(cameraLayoutMode = mode)
+        if (cameraOverlayController.isEnabled.value) {
+            cameraOverlayController.updateSettings(resolveEffectiveCameraSettings(latestSettings))
+        }
+        updateCameraSetting { it.copy(cameraLayoutMode = mode) }
+        pushEdgePillUiState()
+    }
+
+    private fun resolveEffectiveCameraSettings(settings: AppSettings): AppSettings {
+        val clamped = settings.clamped()
+        val entitlements = ProLicenseManager.resolveEntitlements(clamped)
+        return clamped.copy(
+            cameraLayoutMode = if (entitlements.canUseReactionCamera) {
+                clamped.cameraLayoutMode
+            } else {
+                CameraLayoutMode.BUBBLE
+            },
+            cameraBackgroundMode = if (entitlements.canUseAiBackgroundRemoval) {
+                clamped.cameraBackgroundMode
+            } else {
+                BackgroundMode.ORIGINAL
+            }
+        )
+    }
+
+    private fun showProCameraRequiredToast() {
+        Toast.makeText(
+            this,
+            "SmartCast Pro unlocks Reaction Split-Screen & AI Cutout — activate in Home or Settings",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private fun updateCameraSetting(transform: (AppSettings) -> AppSettings) {
@@ -994,7 +1115,7 @@ class PresenterOverlayService : Service() {
             foregroundCameraActive = true
         }
         cameraOverlayController.enable(
-            settings = latestSettings,
+            settings = resolveEffectiveCameraSettings(latestSettings),
             voiceLevel = dependencies.audioCaptureCoordinator.micVoiceLevel
         )
     }

@@ -22,6 +22,7 @@ import com.presentercast.decks.CalloutDeck
 import com.presentercast.recording.RecordingState
 import com.presentercast.settings.AppSettings
 import com.presentercast.settings.BackgroundMode
+import com.presentercast.settings.CameraLayoutMode
 import com.presentercast.settings.CameraRingStyle
 import com.presentercast.settings.CameraShape
 import com.presentercast.settings.CameraSizePreset
@@ -64,6 +65,7 @@ class EdgePillView @JvmOverloads constructor(
 
     var onCameraToggleClicked: (() -> Unit)? = null
     var onCameraFacingToggleClicked: (() -> Unit)? = null
+    var onCameraLayoutSelected: ((CameraLayoutMode) -> Unit)? = null
     var onCameraShapeSelected: ((CameraShape) -> Unit)? = null
     var onCameraSizeSelected: ((CameraSizePreset) -> Unit)? = null
     var onCameraRingSelected: ((CameraRingStyle) -> Unit)? = null
@@ -102,6 +104,7 @@ class EdgePillView @JvmOverloads constructor(
     private val cameraToggleChip: TextView
     private val cameraMenuContainer: LinearLayout
     private val cameraFacingChip: TextView
+    private val layoutChips = LinkedHashMap<CameraLayoutMode, TextView>()
     private val shapeChips = LinkedHashMap<CameraShape, TextView>()
     private val sizeChips = LinkedHashMap<CameraSizePreset, TextView>()
     private val ringChips = LinkedHashMap<CameraRingStyle, TextView>()
@@ -519,6 +522,7 @@ class EdgePillView @JvmOverloads constructor(
         cameraMenuContainer.visibility = if (cameraSectionExpanded) View.VISIBLE else View.GONE
         cameraFacingChip.text = if (currentSettings.useFrontCamera) "Facing: Front" else "Facing: Back"
 
+        highlightSelection(layoutChips, currentSettings.cameraLayoutMode)
         highlightSelection(shapeChips, currentSettings.cameraShape)
         highlightSelection(sizeChips, currentSettings.cameraSizePreset)
         highlightSelection(ringChips, currentSettings.cameraRingStyle)
@@ -764,6 +768,18 @@ class EdgePillView @JvmOverloads constructor(
     }
 
     private fun buildCameraQuickMenu(parent: LinearLayout) {
+        addCameraOptionRow(
+            parent = parent,
+            title = "Layout",
+            options = listOf(
+                CameraLayoutMode.BUBBLE to "Bubble",
+                CameraLayoutMode.HALF_TOP to "Half Top",
+                CameraLayoutMode.HALF_BOTTOM to "Half Bot",
+                CameraLayoutMode.CORNER_LARGE to "1/3 Box"
+            ),
+            store = layoutChips
+        ) { onCameraLayoutSelected?.invoke(it) }
+
         parent.addView(cameraFacingChip, wrapWithBottomMargin(dpToPx(6)))
 
         addCameraOptionRow(
@@ -836,8 +852,10 @@ class EdgePillView @JvmOverloads constructor(
             val chip = createActionButton(text, 0x1FFFFFFF, 0xFFCBD5E1.toInt()) {
                 onPick(value)
             }.apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setPadding(dpToPx(6), dpToPx(5), dpToPx(6), dpToPx(5))
+                setPadding(dpToPx(4), dpToPx(5), dpToPx(4), dpToPx(5))
             }
             store[value] = chip
             row.addView(chip, weightWrapWithEndMargin(if (idx == options.lastIndex) 0 else dpToPx(4)))

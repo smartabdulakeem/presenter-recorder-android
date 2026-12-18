@@ -9,12 +9,15 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.plus
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppSettingsTest {
+    private val testJson = Json { ignoreUnknownKeys = true }
+
     @Test
     fun defaultsMatchApprovedSpec() {
         val s = AppSettings()
@@ -63,6 +66,41 @@ class AppSettingsTest {
         assertEquals(0.65f, s.edgePillOpacity, 0.001f)
         assertEquals(EdgeSide.RIGHT, s.edgePillSide)
         assertEquals(3, s.countdownSeconds)
+
+        // v1.1 defaults
+        assertEquals(ArabicFontStyle.AMIRI_QURAN, s.arabicFontStyle)
+        assertEquals(CalloutAnimation.POP, s.defaultCalloutAnimation)
+        assertFalse(s.calloutLoopAnimation)
+        assertEquals(CameraLayoutMode.BUBBLE, s.cameraLayoutMode)
+        assertEquals(0.45f, s.cameraSplitFraction, 0.001f)
+        assertEquals(0, s.termsAcceptedVersion)
+        assertFalse(s.appLockEnabled)
+        assertEquals("", s.proLicenseKey)
+    }
+
+    @Test
+    fun v1JsonWithoutV11KeysDecodesWithV11Defaults() {
+        val v1Json = """
+            {
+              "fadeHoldSeconds": 3.0,
+              "trailFeel": "SUBTLE",
+              "defaultCardTheme": "LIGHT_CARD",
+              "presenterLabel": "Ustadha Nadia"
+            }
+        """.trimIndent()
+        val decoded = testJson.decodeFromString<AppSettings>(v1Json).clamped()
+        assertEquals(3.0f, decoded.fadeHoldSeconds, 0.001f)
+        assertEquals(TrailFeel.SUBTLE, decoded.trailFeel)
+        assertEquals(CardTheme.LIGHT_CARD, decoded.defaultCardTheme)
+        assertEquals("Ustadha Nadia", decoded.presenterLabel)
+        assertEquals(ArabicFontStyle.AMIRI_QURAN, decoded.arabicFontStyle)
+        assertEquals(CalloutAnimation.POP, decoded.defaultCalloutAnimation)
+        assertFalse(decoded.calloutLoopAnimation)
+        assertEquals(CameraLayoutMode.BUBBLE, decoded.cameraLayoutMode)
+        assertEquals(0.45f, decoded.cameraSplitFraction, 0.001f)
+        assertEquals(0, decoded.termsAcceptedVersion)
+        assertFalse(decoded.appLockEnabled)
+        assertEquals("", decoded.proLicenseKey)
     }
 
     @Test
@@ -73,7 +111,9 @@ class AppSettingsTest {
             edgePillOpacity = 0.05f,
             cameraFpsCap = 120,
             videoFps = 15,
-            countdownSeconds = 9
+            countdownSeconds = 9,
+            cameraSplitFraction = 0.05f,
+            termsAcceptedVersion = -3
         ).clamped()
         assertEquals(10.0f, highAndLow.fadeHoldSeconds, 0.001f)
         assertEquals(2.0f, highAndLow.calloutHoldSeconds, 0.001f)
@@ -81,6 +121,8 @@ class AppSettingsTest {
         assertEquals(30, highAndLow.cameraFpsCap)
         assertEquals(30, highAndLow.videoFps)
         assertEquals(5, highAndLow.countdownSeconds)
+        assertEquals(0.30f, highAndLow.cameraSplitFraction, 0.001f)
+        assertEquals(0, highAndLow.termsAcceptedVersion)
 
         val oppositeBounds = AppSettings(
             fadeHoldSeconds = 0.1f,
@@ -88,7 +130,9 @@ class AppSettingsTest {
             edgePillOpacity = 2.5f,
             cameraFpsCap = 10,
             videoFps = 90,
-            countdownSeconds = -2
+            countdownSeconds = -2,
+            cameraSplitFraction = 0.95f,
+            termsAcceptedVersion = 2
         ).clamped()
         assertEquals(1.0f, oppositeBounds.fadeHoldSeconds, 0.001f)
         assertEquals(10.0f, oppositeBounds.calloutHoldSeconds, 0.001f)
@@ -96,15 +140,19 @@ class AppSettingsTest {
         assertEquals(24, oppositeBounds.cameraFpsCap)
         assertEquals(60, oppositeBounds.videoFps)
         assertEquals(0, oppositeBounds.countdownSeconds)
+        assertEquals(0.65f, oppositeBounds.cameraSplitFraction, 0.001f)
+        assertEquals(2, oppositeBounds.termsAcceptedVersion)
 
         val nonFinite = AppSettings(
             fadeHoldSeconds = Float.NaN,
             calloutHoldSeconds = Float.POSITIVE_INFINITY,
-            edgePillOpacity = Float.NEGATIVE_INFINITY
+            edgePillOpacity = Float.NEGATIVE_INFINITY,
+            cameraSplitFraction = Float.NaN
         ).clamped()
         assertEquals(2.0f, nonFinite.fadeHoldSeconds, 0.001f)
         assertEquals(3.5f, nonFinite.calloutHoldSeconds, 0.001f)
         assertEquals(0.65f, nonFinite.edgePillOpacity, 0.001f)
+        assertEquals(0.45f, nonFinite.cameraSplitFraction, 0.001f)
     }
 
     @Test

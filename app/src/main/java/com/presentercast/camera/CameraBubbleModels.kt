@@ -1,7 +1,9 @@
 package com.presentercast.camera
 
+import com.presentercast.security.ProLicenseManager
 import com.presentercast.settings.AppSettings
 import com.presentercast.settings.BackgroundMode
+import com.presentercast.settings.CameraLayoutMode
 import com.presentercast.settings.CameraResolution
 import com.presentercast.settings.CameraRingStyle
 import com.presentercast.settings.CameraShape
@@ -26,7 +28,10 @@ data class CameraBubbleState(
     val zoomRatio: Float = 1f,
     val exposureCompensation: Int = 0,
     val resolution: CameraResolution,
-    val fpsCap: Int
+    val fpsCap: Int,
+    val layoutMode: CameraLayoutMode = CameraLayoutMode.BUBBLE,
+    val splitFraction: Float = CameraLayoutGeometry.DEFAULT_SPLIT_FRACTION,
+    val reactionLayoutUnlocked: Boolean = false
 ) {
     companion object {
         const val MIN_CUSTOM_SCALE = 0.6f
@@ -34,6 +39,7 @@ data class CameraBubbleState(
 
         fun fromSettings(settings: AppSettings): CameraBubbleState {
             val clamped = settings.clamped()
+            val entitlements = ProLicenseManager.resolveEntitlements(clamped)
             return CameraBubbleState(
                 shape = clamped.cameraShape,
                 sizePreset = clamped.cameraSizePreset,
@@ -50,7 +56,10 @@ data class CameraBubbleState(
                 zoomRatio = 1f,
                 exposureCompensation = 0,
                 resolution = clamped.cameraResolution,
-                fpsCap = clamped.cameraFpsCap
+                fpsCap = clamped.cameraFpsCap,
+                layoutMode = clamped.cameraLayoutMode,
+                splitFraction = CameraLayoutGeometry.clampSplitFraction(clamped.cameraSplitFraction),
+                reactionLayoutUnlocked = entitlements.canUseReactionCamera
             )
         }
     }

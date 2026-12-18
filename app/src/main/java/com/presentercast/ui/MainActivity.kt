@@ -8,11 +8,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -38,9 +39,11 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -52,13 +55,21 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.presentercast.PresenterCastApp
 import com.presentercast.R
 import com.presentercast.overlay.PresenterOverlayService
 import com.presentercast.recording.RecordingService
+import com.presentercast.security.ApkIntegrityChecker
+import com.presentercast.security.CloudLicenseResult
+import com.presentercast.security.LegalPolicyContent
+import com.presentercast.security.LicenseVerificationResult
+import com.presentercast.security.ProLicenseManager
+import com.presentercast.security.SmartSystemLicenseClient
 import com.presentercast.settings.AppSettings
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 enum class MainTab(
@@ -103,11 +114,43 @@ data class PermissionStatus(
     }
 }
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
+
+    private var activeBiometricPrompt: BiometricPrompt? = null
+    private var activeBiometricOnSuccess: (() -> Unit)? = null
+    private var activeBiometricOnFailure: ((String) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+
+        // Always construct BiometricPrompt unconditionally in onCreate so screen rotation
+        // while the system biometric/PIN dialog is visible rebinds safely to the new Activity.
+        activeBiometricPrompt = BiometricPrompt(
+            this,
+            ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    activeBiometricOnSuccess?.invoke()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    val cancelled = errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                        errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
+                        errorCode == BiometricPrompt.ERROR_CANCELED
+                    val message = if (cancelled) {
+                        "Authentication cancelled. Tap Unlock to try again."
+                    } else {
+                        errString.toString()
+                    }
+                    activeBiometricOnFailure?.invoke(message)
+                }
+
+                override fun onAuthenticationFailed() {
+                    activeBiometricOnFailure?.invoke("Biometric not recognized. Try again.")
+                }
+            }
+        )
 
         val container = (applicationContext as PresenterCastApp).container
 
@@ -119,20 +162,72 @@ class MainActivity : ComponentActivity() {
 
                 var currentTab by rememberSaveable { mutableStateOf(MainTab.HOME) }
                 var permissions by remember { mutableStateOf(PermissionStatus.read(context)) }
+                var deviceSupportsLock by remember { mutableStateOf(canAuthenticateDeviceLock(context)) }
                 var promptedLaunchPermissions by rememberSaveable { mutableStateOf(false) }
                 var pendingSinglePermission by remember { mutableStateOf<String?>(null) }
 
-                val settings by container.settingsRepository.settings.collectAsState(initial = AppSettings())
+                var splashDone by rememberSaveable { mutableStateOf(false) }
+                var isUnlockedThisSession by rememberSaveable { mutableStateOf(false) }
+                var autoPromptedAppLock by rememberSaveable { mutableStateOf(false) }
+                var appLockError by remember { mutableStateOf<String?>(null) }
+                var showProDialog by remember { mutableStateOf(false) }
+                var legalDialogDoc by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+                LaunchedEffect(Unit) {
+                    if (!splashDone) {
+                        delay(950L)
+                        splashDone = true
+                    }
+                }
+
+                val loadedSettings by produceState<AppSettings?>(
+                    initialValue = null,
+                    key1 = container.settingsRepository
+                ) {
+                    container.settingsRepository.settings.collect { loaded ->
+                        value = loaded
+                    }
+                }
+                val settings = loadedSettings ?: AppSettings()
+                // Stamp firstLaunchEpochMs once on first launch so the 3-day free trial starts cleanly
+                LaunchedEffect(loadedSettings) {
+                    val current = loadedSettings
+                    if (current != null && current.firstLaunchEpochMs == 0L) {
+                        val nowMs = System.currentTimeMillis()
+                        container.settingsRepository.update {
+                            if (it.firstLaunchEpochMs == 0L) it.copy(firstLaunchEpochMs = nowMs) else it
+                        }
+                    }
+                }
+                val entitlements = remember(
+                    settings.proLicenseKey,
+                    settings.cachedCloudLicenseKey,
+                    settings.cachedCloudExpiresAtEpochMs,
+                    settings.firstLaunchEpochMs
+                ) {
+                    ProLicenseManager.resolveEntitlements(settings)
+                }
+                val integrityStatus = remember {
+                    ApkIntegrityChecker.checkInstalledApk(context)
+                }
                 val decks by container.deckRepository.decks.collectAsState()
                 val isOverlayRunning by PresenterOverlayService.isRunning.collectAsState()
                 val recordingState by RecordingService.state.collectAsState()
                 val countdownRemaining by RecordingService.countdownRemaining.collectAsState()
                 val lastSavedUri by RecordingService.lastSavedUri.collectAsState()
 
+                val gateStage = LaunchGateResolver.resolve(
+                    splashDone = splashDone && loadedSettings != null,
+                    settings = settings,
+                    isUnlockedThisSession = isUnlockedThisSession,
+                    deviceSupportsLock = deviceSupportsLock
+                )
+
                 DisposableEffect(this@MainActivity) {
                     val observer = LifecycleEventObserver { _, event ->
                         if (event == Lifecycle.Event.ON_RESUME) {
                             permissions = PermissionStatus.read(context)
+                            deviceSupportsLock = canAuthenticateDeviceLock(context)
                         }
                     }
                     lifecycle.addObserver(observer)
@@ -144,6 +239,43 @@ class MainActivity : ComponentActivity() {
                 fun showSnackbar(message: String) {
                     coroutineScope.launch {
                         snackbarHostState.showSnackbar(message)
+                    }
+                }
+
+                fun triggerSessionUnlockPrompt() {
+                    promptBiometricUnlock(
+                        title = "Unlock SmartCast",
+                        subtitle = "Confirm your fingerprint, face, or device PIN",
+                        onSuccess = {
+                            appLockError = null
+                            isUnlockedThisSession = true
+                        },
+                        onFailureMessage = { message ->
+                            appLockError = message
+                        }
+                    )
+                }
+
+                // Rebind latest biometric callbacks on every recomposition/rotation so in-flight prompts succeed cleanly
+                DisposableEffect(gateStage) {
+                    if (gateStage == LaunchGateStage.APP_LOCK) {
+                        activeBiometricOnSuccess = {
+                            appLockError = null
+                            isUnlockedThisSession = true
+                        }
+                        activeBiometricOnFailure = { message ->
+                            appLockError = message
+                        }
+                    }
+                    onDispose { }
+                }
+
+                LaunchedEffect(gateStage) {
+                    if (gateStage == LaunchGateStage.APP_LOCK && !autoPromptedAppLock) {
+                        autoPromptedAppLock = true
+                        triggerSessionUnlockPrompt()
+                    } else if (gateStage != LaunchGateStage.APP_LOCK) {
+                        autoPromptedAppLock = false
                     }
                 }
 
@@ -236,109 +368,251 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                Scaffold(
-                    snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-                    bottomBar = {
-                        NavigationBar {
-                            MainTab.entries.forEach { tab ->
-                                val selected = tab == currentTab
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = { currentTab = tab },
-                                    icon = {
-                                        Icon(
-                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = stringResource(tab.labelRes)
-                                        )
-                                    },
-                                    label = { Text(stringResource(tab.labelRes)) }
-                                )
+                when (gateStage) {
+                    LaunchGateStage.SPLASH -> SmartCastLaunchSplash()
+
+                    LaunchGateStage.TERMS_CONSENT -> TermsAndPolicyConsentScreen(
+                        onAccepted = {
+                            coroutineScope.launch {
+                                container.settingsRepository.update {
+                                    it.copy(termsAcceptedVersion = LegalPolicyContent.CURRENT_POLICY_VERSION)
+                                }
                             }
                         }
-                    }
-                ) { innerPadding ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(innerPadding)
-                    ) {
-                        when (currentTab) {
-                            MainTab.HOME -> HomeScreen(
-                                permissions = permissions,
-                                isOverlayRunning = isOverlayRunning,
-                                recordingState = recordingState,
-                                countdownRemaining = countdownRemaining,
-                                settings = settings,
-                                decks = decks,
-                                lastSavedUri = lastSavedUri,
-                                onLaunchOverlay = ::launchOverlayPill,
-                                onStopOverlay = ::stopOverlayPill,
-                                onStopRecording = {
-                                    runCatching {
-                                        context.startService(RecordingService.stopTakeIntent(context))
-                                    }.onFailure {
-                                        showSnackbar("Could not stop active recording.")
-                                    }
-                                },
-                                onOpenAppInfo = {
-                                    openAppInfoSettings(context) { showSnackbar(it) }
-                                },
-                                onOpenOverlayPermission = {
-                                    openOverlayPermissionSettings(context) { showSnackbar(it) }
-                                },
-                                onRequestMicrophone = {
-                                    if (permissions.hasRecordAudio) {
-                                        showSnackbar("Microphone permission is granted.")
-                                    } else {
-                                        requestSinglePermission(Manifest.permission.RECORD_AUDIO)
-                                    }
-                                },
-                                onRequestNotifications = {
-                                    if (permissions.hasNotifications) {
-                                        showSnackbar("Notifications permission is granted.")
-                                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                        requestSinglePermission(Manifest.permission.POST_NOTIFICATIONS)
-                                    }
-                                },
-                                onRequestCamera = {
-                                    if (permissions.hasCamera) {
-                                        showSnackbar("Camera permission is granted.")
-                                    } else {
-                                        requestSinglePermission(Manifest.permission.CAMERA)
-                                    }
-                                },
-                                onOpenRecording = { uri ->
-                                    openVideoUri(context, uri) { showSnackbar(it) }
-                                },
-                                onShareRecording = { uri ->
-                                    shareVideoUri(context, uri) { showSnackbar(it) }
-                                },
-                                onNavigateToDecks = { currentTab = MainTab.DECKS },
-                                onNavigateToSettings = { currentTab = MainTab.SETTINGS }
-                            )
+                    )
 
-                            MainTab.DECKS -> DecksScreen(
-                                deckRepository = container.deckRepository,
-                                defaultCardTheme = settings.defaultCardTheme,
-                                defaultCardPosition = settings.defaultCardPosition,
-                                onShowMessage = ::showSnackbar
-                            )
+                    LaunchGateStage.APP_LOCK -> AppLockScreen(
+                        onUnlockClicked = ::triggerSessionUnlockPrompt,
+                        statusMessage = appLockError
+                    )
 
-                            MainTab.SETTINGS -> SettingsScreen(
-                                settings = settings,
-                                onUpdateSettings = { transform ->
-                                    coroutineScope.launch {
-                                        container.settingsRepository.update(transform)
+                    LaunchGateStage.READY -> {
+                        Scaffold(
+                            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                            bottomBar = {
+                                NavigationBar {
+                                    MainTab.entries.forEach { tab ->
+                                        val selected = tab == currentTab
+                                        NavigationBarItem(
+                                            selected = selected,
+                                            onClick = { currentTab = tab },
+                                            icon = {
+                                                Icon(
+                                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                    contentDescription = stringResource(tab.labelRes)
+                                                )
+                                            },
+                                            label = { Text(stringResource(tab.labelRes)) }
+                                        )
                                     }
-                                },
-                                onPreviewSfx = { style, volume ->
-                                    container.audioCaptureCoordinator.triggerSfx(
-                                        style = style,
-                                        volume = volume,
-                                        playLocally = true,
-                                        mixIntoRecording = false
+                                }
+                            }
+                        ) { innerPadding ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(innerPadding)
+                            ) {
+                                when (currentTab) {
+                                    MainTab.HOME -> HomeScreen(
+                                        permissions = permissions,
+                                        isOverlayRunning = isOverlayRunning,
+                                        recordingState = recordingState,
+                                        countdownRemaining = countdownRemaining,
+                                        settings = settings,
+                                        decks = decks,
+                                        lastSavedUri = lastSavedUri,
+                                        entitlements = entitlements,
+                                        integrityStatus = integrityStatus,
+                                        onOpenProActivation = { showProDialog = true },
+                                        onLaunchOverlay = ::launchOverlayPill,
+                                        onStopOverlay = ::stopOverlayPill,
+                                        onStopRecording = {
+                                            runCatching {
+                                                context.startService(RecordingService.stopTakeIntent(context))
+                                            }.onFailure {
+                                                showSnackbar("Could not stop active recording.")
+                                            }
+                                        },
+                                        onOpenAppInfo = {
+                                            openAppInfoSettings(context) { showSnackbar(it) }
+                                        },
+                                        onOpenOverlayPermission = {
+                                            openOverlayPermissionSettings(context) { showSnackbar(it) }
+                                        },
+                                        onRequestMicrophone = {
+                                            if (permissions.hasRecordAudio) {
+                                                showSnackbar("Microphone permission is granted.")
+                                            } else {
+                                                requestSinglePermission(Manifest.permission.RECORD_AUDIO)
+                                            }
+                                        },
+                                        onRequestNotifications = {
+                                            if (permissions.hasNotifications) {
+                                                showSnackbar("Notifications permission is granted.")
+                                            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                requestSinglePermission(Manifest.permission.POST_NOTIFICATIONS)
+                                            }
+                                        },
+                                        onRequestCamera = {
+                                            if (permissions.hasCamera) {
+                                                showSnackbar("Camera permission is granted.")
+                                            } else {
+                                                requestSinglePermission(Manifest.permission.CAMERA)
+                                            }
+                                        },
+                                        onOpenRecording = { uri ->
+                                            openVideoUri(context, uri) { showSnackbar(it) }
+                                        },
+                                        onShareRecording = { uri ->
+                                            shareVideoUri(context, uri) { showSnackbar(it) }
+                                        },
+                                        onNavigateToDecks = { currentTab = MainTab.DECKS },
+                                        onNavigateToSettings = { currentTab = MainTab.SETTINGS }
+                                    )
+
+                                    MainTab.DECKS -> DecksScreen(
+                                        deckRepository = container.deckRepository,
+                                        defaultCardTheme = settings.defaultCardTheme,
+                                        defaultCardPosition = settings.defaultCardPosition,
+                                        arabicFontStyle = settings.arabicFontStyle,
+                                        defaultCalloutAnimation = settings.defaultCalloutAnimation,
+                                        defaultLoopAnimation = settings.calloutLoopAnimation,
+                                        entitlements = entitlements,
+                                        onOpenProActivation = { showProDialog = true },
+                                        onShowMessage = ::showSnackbar
+                                    )
+
+                                    MainTab.SETTINGS -> SettingsScreen(
+                                        settings = settings,
+                                        entitlements = entitlements,
+                                        integrityStatus = integrityStatus,
+                                        deviceSupportsLock = deviceSupportsLock,
+                                        onUpdateSettings = { transform ->
+                                            coroutineScope.launch {
+                                                container.settingsRepository.update(transform)
+                                            }
+                                        },
+                                        onPreviewSfx = { style, volume ->
+                                            container.audioCaptureCoordinator.triggerSfx(
+                                                style = style,
+                                                volume = volume,
+                                                playLocally = true,
+                                                mixIntoRecording = false
+                                            )
+                                        },
+                                        onOpenProActivation = { showProDialog = true },
+                                        onToggleAppLock = { wantEnable ->
+                                            if (!entitlements.canUseAppLock) {
+                                                showProDialog = true
+                                            } else if (wantEnable) {
+                                                val supported = canAuthenticateDeviceLock(context)
+                                                deviceSupportsLock = supported
+                                                if (!supported) {
+                                                    showSnackbar("No screen lock or biometric enrolled. Set a PIN or fingerprint in Android Settings first.")
+                                                } else {
+                                                    promptBiometricUnlock(
+                                                        title = "Enable SmartCast App Lock",
+                                                        subtitle = "Verify your identity to protect SmartCast on launch",
+                                                        onSuccess = {
+                                                            isUnlockedThisSession = true
+                                                            coroutineScope.launch {
+                                                                container.settingsRepository.update {
+                                                                    it.copy(appLockEnabled = true)
+                                                                }
+                                                            }
+                                                            showSnackbar("Biometric / PIN App Lock enabled.")
+                                                        },
+                                                        onFailureMessage = { message ->
+                                                            showSnackbar(message)
+                                                        }
+                                                    )
+                                                }
+                                            } else {
+                                                coroutineScope.launch {
+                                                    container.settingsRepository.update {
+                                                        it.copy(appLockEnabled = false)
+                                                    }
+                                                }
+                                                showSnackbar("App Lock disabled.")
+                                            }
+                                        },
+                                        onViewTerms = {
+                                            legalDialogDoc = LegalPolicyContent.termsTitle to LegalPolicyContent.termsBody
+                                        },
+                                        onViewPrivacy = {
+                                            legalDialogDoc = LegalPolicyContent.privacyTitle to LegalPolicyContent.privacyBody
+                                        }
                                     )
                                 }
+                            }
+                        }
+
+                        if (showProDialog) {
+                            val activeDisplayKey = settings.cachedCloudLicenseKey.ifBlank { settings.proLicenseKey }
+                            ProActivationDialog(
+                                currentKey = activeDisplayKey,
+                                entitlements = entitlements,
+                                onActivate = { rawKey ->
+                                    // 1. Check offline SMARTCAST-PRO-... HMAC key first (instant)
+                                    val offlineResult = ProLicenseManager.verifyKey(rawKey)
+                                    if (offlineResult is LicenseVerificationResult.Valid) {
+                                        container.settingsRepository.update {
+                                            it.copy(
+                                                proLicenseKey = offlineResult.normalizedKey,
+                                                cachedCloudLicenseKey = "",
+                                                cachedCloudExpiresAtEpochMs = 0L
+                                            )
+                                        }
+                                        offlineResult
+                                    } else if (SmartSystemLicenseClient.looksLikeSmartSystemKey(rawKey)) {
+                                        // 2. Verify Smart System / Paystack key (SC-PRO-... or SS-... master pass)
+                                        when (val cloud = SmartSystemLicenseClient.verifyCloudKey(rawKey)) {
+                                            is CloudLicenseResult.Valid -> {
+                                                container.settingsRepository.update {
+                                                    it.copy(
+                                                        proLicenseKey = cloud.normalizedKey,
+                                                        cachedCloudLicenseKey = cloud.normalizedKey,
+                                                        cachedCloudExpiresAtEpochMs = cloud.expiresAtEpochMs
+                                                    )
+                                                }
+                                                LicenseVerificationResult.Valid(
+                                                    normalizedKey = cloud.normalizedKey,
+                                                    payload = cloud.tier,
+                                                    isCloudKey = true,
+                                                    expiresAtEpochMs = cloud.expiresAtEpochMs
+                                                )
+                                            }
+                                            is CloudLicenseResult.Invalid -> {
+                                                LicenseVerificationResult.Invalid(cloud.reason)
+                                            }
+                                        }
+                                    } else {
+                                        LicenseVerificationResult.Invalid(
+                                            "Enter a valid Smart System key (SC-PRO-3650D-XXXXXX) or offline Pro key (SMARTCAST-PRO-...)."
+                                        )
+                                    }
+                                },
+                                onBuyViaPaystack = {
+                                    openExternalUrl(context, ProLicenseManager.PAYSTACK_PURCHASE_URL) {
+                                        showSnackbar(it)
+                                    }
+                                },
+                                onClearKey = {
+                                    coroutineScope.launch {
+                                        container.settingsRepository.update { it.resetProOnlyFields() }
+                                    }
+                                    showSnackbar("Pro license key cleared.")
+                                },
+                                onDismiss = { showProDialog = false }
+                            )
+                        }
+
+                        legalDialogDoc?.let { (docTitle, docBody) ->
+                            LegalDocumentDialog(
+                                title = docTitle,
+                                body = docBody,
+                                onDismiss = { legalDialogDoc = null }
                             )
                         }
                     }
@@ -346,6 +620,45 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    private fun promptBiometricUnlock(
+        title: String,
+        subtitle: String,
+        onSuccess: () -> Unit,
+        onFailureMessage: (String) -> Unit
+    ) {
+        if (!canAuthenticateDeviceLock(this)) {
+            onFailureMessage("No device biometric or screen lock configured.")
+            return
+        }
+        activeBiometricOnSuccess = onSuccess
+        activeBiometricOnFailure = onFailureMessage
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setAllowedAuthenticators(
+                BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            )
+            .build()
+        activeBiometricPrompt?.authenticate(promptInfo)
+    }
+}
+
+private fun openExternalUrl(context: Context, url: String, onError: (String) -> Unit) {
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+        if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(intent) }.onFailure {
+        onError("Unable to open browser for checkout.")
+    }
+}
+
+private fun canAuthenticateDeviceLock(context: Context): Boolean {
+    val authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK or
+        BiometricManager.Authenticators.DEVICE_CREDENTIAL
+    return BiometricManager.from(context).canAuthenticate(authenticators) ==
+        BiometricManager.BIOMETRIC_SUCCESS
 }
 
 private val LightColors = lightColorScheme(

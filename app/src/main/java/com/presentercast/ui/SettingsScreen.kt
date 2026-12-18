@@ -27,15 +27,19 @@ import androidx.compose.material.icons.automirrored.rounded.SpeakerNotes
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.PrivacyTip
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideoSettings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -45,6 +49,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -65,13 +70,22 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.presentercast.security.AccessTier
+import com.presentercast.security.IntegrityStatus
+import com.presentercast.security.ProEntitlements
+import com.presentercast.security.ProLicenseManager
 import com.presentercast.settings.AppSettings
+import com.presentercast.settings.ArabicFontStyle
 import com.presentercast.settings.AudioMode
 import com.presentercast.settings.BackgroundMode
 import com.presentercast.settings.BitratePreset
+import com.presentercast.settings.CalloutAnimation
+import com.presentercast.settings.CameraLayoutMode
 import com.presentercast.settings.CameraResolution
 import com.presentercast.settings.CameraRingStyle
 import com.presentercast.settings.CameraShape
@@ -83,6 +97,7 @@ import com.presentercast.settings.OrientationMode
 import com.presentercast.settings.SfxStyle
 import com.presentercast.settings.TrailFeel
 import com.presentercast.settings.VideoResolution
+import com.presentercast.text.ArabicTypography
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
@@ -90,14 +105,22 @@ import kotlinx.coroutines.delay
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
+    entitlements: ProEntitlements,
+    integrityStatus: IntegrityStatus,
+    deviceSupportsLock: Boolean,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
-    onPreviewSfx: (SfxStyle, Float) -> Unit
+    onPreviewSfx: (SfxStyle, Float) -> Unit,
+    onOpenProActivation: () -> Unit,
+    onToggleAppLock: (Boolean) -> Unit,
+    onViewTerms: () -> Unit,
+    onViewPrivacy: () -> Unit
 ) {
     val scrollState = rememberScrollState()
     var expandArrows by rememberSaveable { mutableStateOf(true) }
     var expandPopUp by rememberSaveable { mutableStateOf(true) }
     var expandCamera by rememberSaveable { mutableStateOf(true) }
     var expandRecording by rememberSaveable { mutableStateOf(true) }
+    var expandSecurity by rememberSaveable { mutableStateOf(true) }
     var showResetDialog by remember { mutableStateOf(false) }
 
     Column(
@@ -242,13 +265,100 @@ fun SettingsScreen(
                 }
             )
 
-            SettingChoiceGroup(
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Arabic & Typography Font",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                ChoiceChipWrap(
+                    options = ArabicFontStyle.entries,
+                    selected = settings.arabicFontStyle,
+                    labelFor = { it.displayLabel() },
+                    onSelect = { style -> onUpdateSettings { it.copy(arabicFontStyle = style) } }
+                )
+                ArabicFontPreviewBanner(fontStyle = settings.arabicFontStyle)
+            }
+
+            val effectiveDefaultTheme = if (
+                settings.defaultCardTheme == CardTheme.TAJWEED_GOLD && !entitlements.canUseTajweedGoldTheme
+            ) CardTheme.DARK_GLASS else settings.defaultCardTheme
+            val effectiveDefaultAnim = if (entitlements.canUseAdvancedTextAnimations) {
+                settings.defaultCalloutAnimation
+            } else {
+                CalloutAnimation.POP
+            }
+
+            ProSettingChoiceGroup(
                 label = "Default card theme",
                 options = CardTheme.entries,
-                selected = settings.defaultCardTheme,
+                selected = effectiveDefaultTheme,
                 labelFor = { it.displayLabel() },
+                isProOption = { it == CardTheme.TAJWEED_GOLD },
+                isProUnlocked = entitlements.canUseTajweedGoldTheme,
+                onProLockedClick = onOpenProActivation,
                 onSelect = { theme -> onUpdateSettings { it.copy(defaultCardTheme = theme) } }
             )
+
+            ProSettingChoiceGroup(
+                label = "Default Callout Animation",
+                options = CalloutAnimation.entries,
+                selected = effectiveDefaultAnim,
+                labelFor = { it.displayLabel() },
+                isProOption = { it != CalloutAnimation.POP },
+                isProUnlocked = entitlements.canUseAdvancedTextAnimations,
+                onProLockedClick = onOpenProActivation,
+                onSelect = { anim -> onUpdateSettings { it.copy(defaultCalloutAnimation = anim) } }
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        if (!entitlements.canUseAdvancedTextAnimations) {
+                            onOpenProActivation()
+                        } else {
+                            onUpdateSettings { it.copy(calloutLoopAnimation = !it.calloutLoopAnimation) }
+                        }
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Repeat Loop",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        if (!entitlements.canUseAdvancedTextAnimations) {
+                            ProBadgePill(unlocked = false)
+                        }
+                    }
+                    Text(
+                        text = "Keep animated callouts & word spotlights repeating continuously",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = settings.calloutLoopAnimation && entitlements.canUseAdvancedTextAnimations,
+                    onCheckedChange = { enabled ->
+                        if (!entitlements.canUseAdvancedTextAnimations) {
+                            onOpenProActivation()
+                        } else {
+                            onUpdateSettings { it.copy(calloutLoopAnimation = enabled) }
+                        }
+                    }
+                )
+            }
 
             SettingChoiceGroup(
                 label = "Default card position",
@@ -307,6 +417,78 @@ fun SettingsScreen(
             expanded = expandCamera,
             onToggleExpand = { expandCamera = !expandCamera }
         ) {
+            val effectiveCameraLayout = if (entitlements.canUseReactionCamera) {
+                settings.cameraLayoutMode
+            } else {
+                CameraLayoutMode.BUBBLE
+            }
+            ProSettingChoiceGroup(
+                label = "Camera Reaction Layout",
+                options = CameraLayoutMode.entries,
+                selected = effectiveCameraLayout,
+                labelFor = { it.displayLabel() },
+                isProOption = { it != CameraLayoutMode.BUBBLE },
+                isProUnlocked = entitlements.canUseReactionCamera,
+                onProLockedClick = onOpenProActivation,
+                onSelect = { mode -> onUpdateSettings { it.copy(cameraLayoutMode = mode) } }
+            )
+
+            Column(
+                modifier = if (!entitlements.canUseReactionCamera) {
+                    Modifier.clickable { onOpenProActivation() }
+                } else {
+                    Modifier
+                },
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Half-Screen Split Height",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        if (!entitlements.canUseReactionCamera) {
+                            ProBadgePill(unlocked = false)
+                        }
+                    }
+                    Text(
+                        text = "${(settings.cameraSplitFraction * 100f).roundToInt()}%",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                var splitDraft by remember(settings.cameraSplitFraction) {
+                    mutableFloatStateOf(settings.cameraSplitFraction)
+                }
+                Slider(
+                    value = splitDraft.coerceIn(0.30f, 0.65f),
+                    onValueChange = { raw ->
+                        if (entitlements.canUseReactionCamera) {
+                            val snapped = (raw / 0.05f).roundToInt() * 0.05f
+                            splitDraft = snapped.coerceIn(0.30f, 0.65f)
+                        }
+                    },
+                    onValueChangeFinished = {
+                        if (entitlements.canUseReactionCamera) {
+                            onUpdateSettings { it.copy(cameraSplitFraction = splitDraft) }
+                        } else {
+                            onOpenProActivation()
+                        }
+                    },
+                    valueRange = 0.30f..0.65f,
+                    enabled = entitlements.canUseReactionCamera
+                )
+            }
+
             SettingChoiceGroup(
                 label = "Default camera",
                 options = listOf(true, false),
@@ -378,11 +560,19 @@ fun SettingsScreen(
                 onCommit = { text -> onUpdateSettings { it.copy(presenterLabel = text) } }
             )
 
-            SettingChoiceGroup(
+            val effectiveCameraBg = if (entitlements.canUseAiBackgroundRemoval) {
+                settings.cameraBackgroundMode
+            } else {
+                BackgroundMode.ORIGINAL
+            }
+            ProSettingChoiceGroup(
                 label = "Background mode",
                 options = BackgroundMode.entries,
-                selected = settings.cameraBackgroundMode,
+                selected = effectiveCameraBg,
                 labelFor = { it.displayLabel() },
+                isProOption = { it != BackgroundMode.ORIGINAL },
+                isProUnlocked = entitlements.canUseAiBackgroundRemoval,
+                onProLockedClick = onOpenProActivation,
                 onSelect = { mode -> onUpdateSettings { it.copy(cameraBackgroundMode = mode) } }
             )
 
@@ -493,6 +683,198 @@ fun SettingsScreen(
             )
         }
 
+        // Section 5: Legal, License & Security
+        SettingsSectionCard(
+            title = "5. Legal, License & Security",
+            subtitle = "Offline Pro key, Biometric/PIN App Lock, APK integrity & policies",
+            icon = Icons.Rounded.VerifiedUser,
+            expanded = expandSecurity,
+            onToggleExpand = { expandSecurity = !expandSecurity }
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            val activeKeyDisplay = settings.cachedCloudLicenseKey.ifBlank { settings.proLicenseKey }
+                            Text(
+                                text = when (entitlements.accessTier) {
+                                    AccessTier.PAID_PRO -> "SmartCast Pro License"
+                                    AccessTier.FREE_TRIAL -> "3-Day Free Trial (${ProLicenseManager.formatTrialRemaining(entitlements.trialRemainingMs)})"
+                                    AccessTier.FREE_EXPIRED -> "SmartCast Free Edition"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = when (entitlements.accessTier) {
+                                    AccessTier.PAID_PRO -> activeKeyDisplay
+                                    AccessTier.FREE_TRIAL -> "Upgrade anytime via Paystack (${ProLicenseManager.PRO_PRICE_DISPLAY} Lifetime) or enter a Smart System key"
+                                    AccessTier.FREE_EXPIRED -> "Pay ${ProLicenseManager.PRO_PRICE_DISPLAY} via Paystack or enter a Smart System SC-PRO key"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = if (entitlements.accessTier == AccessTier.PAID_PRO) FontFamily.Monospace else null,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        ProBadgePill(
+                            unlocked = entitlements.isPro,
+                            accessTier = entitlements.accessTier,
+                            trialRemainingMs = entitlements.trialRemainingMs
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = onOpenProActivation,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                when (entitlements.accessTier) {
+                                    AccessTier.PAID_PRO -> "Manage Key"
+                                    AccessTier.FREE_TRIAL -> "Buy / Activate (${ProLicenseManager.PRO_PRICE_DISPLAY})"
+                                    AccessTier.FREE_EXPIRED -> "Unlock Pro (${ProLicenseManager.PRO_PRICE_DISPLAY})"
+                                }
+                            )
+                        }
+                        if (settings.proLicenseKey.isNotBlank() || settings.cachedCloudLicenseKey.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    onUpdateSettings { it.resetProOnlyFields() }
+                                },
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error
+                                )
+                            ) {
+                                Text("Clear Key")
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        val currentChecked = settings.appLockEnabled && entitlements.canUseAppLock && deviceSupportsLock
+                        onToggleAppLock(!currentChecked)
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Biometric / PIN App Lock",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        if (!entitlements.canUseAppLock) {
+                            ProBadgePill(unlocked = false)
+                        }
+                    }
+                    val lockSubtitle = when {
+                        !deviceSupportsLock ->
+                            "No screen lock or biometric enrolled on this device (set in Android Settings)"
+                        !entitlements.canUseAppLock ->
+                            "Requires SmartCast Pro — protect decks and settings on app launch"
+                        else ->
+                            "Require fingerprint, face, or device PIN when opening SmartCast"
+                    }
+                    Text(
+                        text = lockSubtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = settings.appLockEnabled && entitlements.canUseAppLock && deviceSupportsLock,
+                    onCheckedChange = onToggleAppLock
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                ) {
+                    Text(
+                        text = "APK Signature Integrity",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = when (integrityStatus) {
+                            IntegrityStatus.VERIFIED_OFFICIAL ->
+                                "Verified against official SmartCast release certificate"
+                            IntegrityStatus.DEBUG_BUILD ->
+                                "Debug build running locally (release certificate check skipped)"
+                            IntegrityStatus.UNVERIFIED_TAMPERED ->
+                                "Warning: APK signature does not match the official SmartCast certificate"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IntegrityBadgePill(status = integrityStatus)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onViewTerms,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Description,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("View Terms")
+                }
+                OutlinedButton(
+                    onClick = onViewPrivacy,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PrivacyTip,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Privacy Policy")
+                }
+            }
+        }
+
         OutlinedButton(
             onClick = { showResetDialog = true },
             modifier = Modifier.fillMaxWidth()
@@ -509,12 +891,17 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { showResetDialog = false },
             title = { Text("Reset Settings?") },
-            text = { Text("Restore all 4 settings sections back to SmartCast defaults?") },
+            text = {
+                Text(
+                    "Restore studio, camera, typography, and recording settings to SmartCast defaults? " +
+                        "Your Pro license key and legal policy acceptance are kept."
+                )
+            },
             confirmButton = {
                 Button(
                     onClick = {
                         showResetDialog = false
-                        onUpdateSettings { AppSettings() }
+                        onUpdateSettings(::resetConfigurableSettings)
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
@@ -666,6 +1053,91 @@ private fun SettingSliderRow(
         )
     }
 }
+
+@Composable
+private fun ArabicFontPreviewBanner(fontStyle: ArabicFontStyle) {
+    val sampleText = "بِسۡمِ اللَّهِ الرَّحۡمَٰنِ الرَّحِيمِ  ·  نۡ · بً بٍ بٌ"
+    val fontFamily = remember(fontStyle) {
+        ArabicTypography.resolveComposeFontFamily(fontStyle)
+    }
+    val lineMult = remember { ArabicTypography.recommendedLineHeightMultiplier(sampleText) }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+        color = Color(0xFF1B150C),
+        border = BorderStroke(1.dp, Color(0xFFD4AF37).copy(alpha = 0.65f))
+    ) {
+        Text(
+            text = sampleText,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            style = LocalTextStyle.current.copy(
+                fontFamily = fontFamily,
+                fontSize = 18.sp,
+                lineHeight = (18f * lineMult).sp,
+                color = Color(0xFFFDE68A),
+                textDirection = TextDirection.Content
+            )
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun <T> ProSettingChoiceGroup(
+    label: String,
+    options: List<T>,
+    selected: T,
+    labelFor: (T) -> String,
+    isProOption: (T) -> Boolean,
+    isProUnlocked: Boolean,
+    onProLockedClick: () -> Unit,
+    onSelect: (T) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            options.forEach { option ->
+                val locked = isProOption(option) && !isProUnlocked
+                FilterChip(
+                    selected = option == selected,
+                    onClick = {
+                        if (locked) {
+                            onProLockedClick()
+                        } else {
+                            onSelect(option)
+                        }
+                    },
+                    label = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(labelFor(option))
+                            if (locked) {
+                                ProBadgePill(unlocked = false)
+                            }
+                        }
+                    }
+                )
+            }
+        }
+    }
+}
+
+internal fun resetConfigurableSettings(current: AppSettings): AppSettings =
+    AppSettings(
+        termsAcceptedVersion = current.termsAcceptedVersion,
+        proLicenseKey = current.proLicenseKey
+    )
 
 @Composable
 private fun <T> SettingChoiceGroup(

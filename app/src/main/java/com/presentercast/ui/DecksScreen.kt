@@ -1,5 +1,6 @@
 package com.presentercast.ui
 
+import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -15,6 +16,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
@@ -34,7 +39,9 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -64,21 +71,44 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.presentercast.decks.CalloutCard
 import com.presentercast.decks.CalloutDeck
 import com.presentercast.decks.DeckDecodeResult
 import com.presentercast.decks.DeckRepository
 import com.presentercast.decks.toDeckValue
+import com.presentercast.security.ProEntitlements
+import com.presentercast.settings.ArabicFontStyle
+import com.presentercast.settings.CalloutAnimation
 import com.presentercast.settings.CardPosition
 import com.presentercast.settings.CardTheme
+import com.presentercast.text.ArabicKeypadLayout
+import com.presentercast.text.ArabicKeypadPanel
+import com.presentercast.text.ArabicTypography
+import com.presentercast.text.CalloutTextAnimator
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -86,6 +116,7 @@ import java.util.Locale
 import java.util.UUID
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -94,6 +125,11 @@ fun DecksScreen(
     deckRepository: DeckRepository,
     defaultCardTheme: CardTheme,
     defaultCardPosition: CardPosition,
+    arabicFontStyle: ArabicFontStyle,
+    defaultCalloutAnimation: CalloutAnimation,
+    defaultLoopAnimation: Boolean,
+    entitlements: ProEntitlements,
+    onOpenProActivation: () -> Unit,
     onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -194,6 +230,7 @@ fun DecksScreen(
                     DeckItemCard(
                         deck = deck,
                         expanded = expanded,
+                        arabicFontStyle = arabicFontStyle,
                         onToggleExpand = {
                             expandedDeckId = if (expanded) null else deck.deckId
                         },
@@ -348,6 +385,11 @@ fun DecksScreen(
             existingCard = existingCard,
             defaultTheme = defaultCardTheme,
             defaultPosition = defaultCardPosition,
+            arabicFontStyle = arabicFontStyle,
+            defaultCalloutAnimation = defaultCalloutAnimation,
+            defaultLoopAnimation = defaultLoopAnimation,
+            entitlements = entitlements,
+            onOpenProActivation = onOpenProActivation,
             onDismiss = { cardEditorTarget = null },
             onSave = { savedCard ->
                 val updatedCards = DeckMutations.upsertCard(targetDeck.cards, savedCard)
@@ -468,6 +510,7 @@ private fun EmptyDecksState(
 private fun DeckItemCard(
     deck: CalloutDeck,
     expanded: Boolean,
+    arabicFontStyle: ArabicFontStyle,
     onToggleExpand: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
@@ -562,6 +605,7 @@ private fun DeckItemCard(
                         deck.cards.forEachIndexed { index, card ->
                             CardPreviewItem(
                                 card = card,
+                                arabicFontStyle = arabicFontStyle,
                                 canMoveUp = index > 0,
                                 canMoveDown = index < deck.cards.lastIndex,
                                 onMoveUp = { onMoveCardUp(index) },
@@ -580,6 +624,7 @@ private fun DeckItemCard(
 @Composable
 private fun CardPreviewItem(
     card: CalloutCard,
+    arabicFontStyle: ArabicFontStyle,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
     onMoveUp: () -> Unit,
@@ -592,7 +637,10 @@ private fun CardPreviewItem(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            CalloutCardVisualPreview(card = card)
+            CalloutCardVisualPreview(
+                card = card,
+                arabicFontStyle = arabicFontStyle
+            )
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -600,8 +648,9 @@ private fun CardPreviewItem(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 val holdLabel = card.holdSeconds?.let { String.format(Locale.US, "%.1fs", it) } ?: "Default hold"
+                val loopLabel = if (card.loopAnimation) " ↻" else ""
                 Text(
-                    text = "${card.cardPosition.displayLabel()} · ${card.cardTheme.displayLabel()} · $holdLabel",
+                    text = "${card.cardPosition.displayLabel()} · ${card.cardTheme.displayLabel()} · ${card.calloutAnimation.displayLabel()}$loopLabel · $holdLabel",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f)
@@ -643,8 +692,46 @@ private fun CardPreviewItem(
 }
 
 @Composable
-private fun CalloutCardVisualPreview(card: CalloutCard) {
+private fun CalloutCardVisualPreview(
+    card: CalloutCard,
+    arabicFontStyle: ArabicFontStyle
+) {
     val palette = card.cardTheme.previewPalette()
+    val parsed = remember(card.text) { CalloutTextAnimator.parseFocusSpans(card.text) }
+    val hasArabic = remember(parsed.displayText) {
+        parsed.isArabic || ArabicTypography.containsHarakat(parsed.displayText)
+    }
+    val fontFamily = remember(arabicFontStyle, hasArabic) {
+        if (hasArabic) ArabicTypography.resolveComposeFontFamily(arabicFontStyle) else null
+    }
+    val lineMultiplier = remember(parsed.displayText) {
+        ArabicTypography.recommendedLineHeightMultiplier(parsed.displayText)
+    }
+    val focusColor = remember(card.cardTheme) {
+        when (card.cardTheme) {
+            CardTheme.TAJWEED_GOLD -> Color(0xFFFDE047)
+            CardTheme.LIGHT_CARD -> Color(0xFFD97706)
+            else -> Color(0xFFFDE68A)
+        }
+    }
+    val styledText = remember(parsed, focusColor) {
+        buildAnnotatedString {
+            append(parsed.displayText)
+            parsed.focusRanges.forEach { range ->
+                if (range.first in parsed.displayText.indices && range.last in parsed.displayText.indices) {
+                    addStyle(
+                        style = SpanStyle(
+                            color = focusColor,
+                            fontWeight = FontWeight.ExtraBold
+                        ),
+                        start = range.first,
+                        end = range.last + 1
+                    )
+                }
+            }
+        }
+    }
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(palette.cornerDp.dp),
@@ -652,7 +739,10 @@ private fun CalloutCardVisualPreview(card: CalloutCard) {
         border = BorderStroke(1.dp, palette.strokeColor)
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+            modifier = Modifier.padding(
+                horizontal = 14.dp,
+                vertical = if (hasArabic) 14.dp else 11.dp
+            ),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             val badgeText = card.badge?.trim().orEmpty()
@@ -672,10 +762,14 @@ private fun CalloutCardVisualPreview(card: CalloutCard) {
                     )
                 }
             }
+            val baseFontSp = if (hasArabic) 18f else 15f
             Text(
-                text = card.text,
+                text = styledText,
                 modifier = Modifier.fillMaxWidth(),
                 style = MaterialTheme.typography.bodyMedium.copy(
+                    fontFamily = fontFamily,
+                    fontSize = baseFontSp.sp,
+                    lineHeight = (baseFontSp * lineMultiplier).sp,
                     fontWeight = FontWeight.SemiBold,
                     textDirection = TextDirection.Content
                 ),
@@ -725,24 +819,58 @@ private fun DeckTitleDialog(
     )
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 private fun CardEditorDialog(
     deckTitle: String,
     existingCard: CalloutCard?,
     defaultTheme: CardTheme,
     defaultPosition: CardPosition,
+    arabicFontStyle: ArabicFontStyle,
+    defaultCalloutAnimation: CalloutAnimation,
+    defaultLoopAnimation: Boolean,
+    entitlements: ProEntitlements,
+    onOpenProActivation: () -> Unit,
     onDismiss: () -> Unit,
     onSave: (CalloutCard) -> Unit
 ) {
-    var text by remember(existingCard) { mutableStateOf(existingCard?.text.orEmpty()) }
+    val context = LocalContext.current
+    val view = LocalView.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val textFocusRequester = remember { FocusRequester() }
+
+    var textValue by remember(existingCard) {
+        val initial = existingCard?.text.orEmpty()
+        mutableStateOf(TextFieldValue(text = initial, selection = TextRange(initial.length)))
+    }
     var badge by remember(existingCard) { mutableStateOf(existingCard?.badge.orEmpty()) }
     var position by remember(existingCard) {
         mutableStateOf(existingCard?.cardPosition ?: defaultPosition)
     }
     var theme by remember(existingCard) {
-        mutableStateOf(existingCard?.cardTheme ?: defaultTheme)
+        val fallbackTheme = if (defaultTheme == CardTheme.TAJWEED_GOLD && !entitlements.canUseTajweedGoldTheme) {
+            CardTheme.DARK_GLASS
+        } else {
+            defaultTheme
+        }
+        mutableStateOf(existingCard?.cardTheme ?: fallbackTheme)
     }
+    var animation by remember(existingCard) {
+        val fallbackAnim = if (entitlements.canUseAdvancedTextAnimations) {
+            defaultCalloutAnimation
+        } else {
+            CalloutAnimation.POP
+        }
+        mutableStateOf(existingCard?.calloutAnimation ?: fallbackAnim)
+    }
+    var loopAnimation by remember(existingCard) {
+        val fallbackLoop = defaultLoopAnimation && entitlements.canUseAdvancedTextAnimations
+        mutableStateOf(existingCard?.loopAnimation ?: fallbackLoop)
+    }
+    var showArabicKeypad by remember { mutableStateOf(false) }
+    var pendingShowSystemIme by remember { mutableStateOf(false) }
+    var hasToggledKeypadMode by remember { mutableStateOf(false) }
     var useCustomHold by remember(existingCard) {
         mutableStateOf(existingCard?.holdSeconds != null)
     }
@@ -750,156 +878,453 @@ private fun CardEditorDialog(
         mutableFloatStateOf(existingCard?.holdSeconds ?: 4.0f)
     }
 
+    LaunchedEffect(showArabicKeypad, pendingShowSystemIme) {
+        if (showArabicKeypad) {
+            hasToggledKeypadMode = true
+            keyboardController?.hide()
+            val imm = context.getSystemService(InputMethodManager::class.java)
+            imm?.hideSoftInputFromWindow(view.windowToken, 0)
+            // Force-clear focus and wait one frame so Compose tears down any live OS IME
+            // PlatformTextInputSession before re-focusing under InterceptPlatformTextInput.
+            focusManager.clearFocus(force = true)
+            withFrameNanos { }
+            textFocusRequester.requestFocus()
+        } else if (pendingShowSystemIme || hasToggledKeypadMode) {
+            pendingShowSystemIme = false
+            hasToggledKeypadMode = false
+            focusManager.clearFocus(force = true)
+            withFrameNanos { }
+            textFocusRequester.requestFocus()
+            keyboardController?.show()
+        }
+    }
+
     val previewCard = CalloutCard(
         id = existingCard?.id ?: "preview",
-        text = text.ifBlank { "Preview text — معاينة النص ✨" },
+        text = textValue.text.ifBlank { "Preview text — معاينة النص ✨" },
         position = position.toDeckValue(),
         theme = theme.toDeckValue(),
         holdSeconds = if (useCustomHold) customHoldSeconds else null,
-        badge = badge.trim().ifBlank { null }
+        badge = badge.trim().ifBlank { null },
+        animation = animation.toDeckValue(),
+        loopAnimation = loopAnimation
     )
 
-    AlertDialog(
+    val editorHasArabic = showArabicKeypad ||
+        ArabicTypography.containsArabic(textValue.text) ||
+        ArabicTypography.containsHarakat(textValue.text)
+    val editorFontFamily = remember(arabicFontStyle, editorHasArabic) {
+        if (editorHasArabic) ArabicTypography.resolveComposeFontFamily(arabicFontStyle) else null
+    }
+    val editorLineMultiplier = remember(textValue.text) {
+        ArabicTypography.recommendedLineHeightMultiplier(textValue.text)
+    }
+
+    fun applyFocusWrap() {
+        val res = ArabicKeypadLayout.wrapSelectionWithFocus(
+            text = textValue.text,
+            selStart = textValue.selection.start,
+            selEnd = textValue.selection.end
+        )
+        textValue = TextFieldValue(
+            text = res.text,
+            selection = TextRange(res.selectionStart, res.selectionEnd)
+        )
+    }
+
+    Dialog(
         onDismissRequest = onDismiss,
-        title = {
-            Text(
-                text = if (existingCard == null) "Add Card to $deckTitle" else "Edit Card",
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        },
-        text = {
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.95f)
+                .navigationBarsPadding()
+                .imePadding()
+                .heightIn(max = 760.dp),
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
+                    .padding(horizontal = 16.dp, vertical = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Live Card Preview",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                CalloutCardVisualPreview(card = previewCard)
-
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Callout text (LTR, RTL, CJK, emoji)") },
-                    minLines = 2,
-                    maxLines = 4,
-                    textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Content)
+                    text = if (existingCard == null) "Add Card to $deckTitle" else "Edit Card",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
 
-                OutlinedTextField(
-                    value = badge,
-                    onValueChange = { badge = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Optional badge (e.g. Tip, ملاحظة)") },
-                    singleLine = true,
-                    textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Content)
-                )
-
-                Text(
-                    text = "Screen Position",
-                    style = MaterialTheme.typography.labelLarge
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    CardPosition.entries.forEach { option ->
+                    Text(
+                        text = "Live Card Preview (${arabicFontStyle.displayLabel()})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    CalloutCardVisualPreview(
+                        card = previewCard,
+                        arabicFontStyle = arabicFontStyle
+                    )
+
+                    InterceptPlatformTextInput(
+                        interceptor = { request, nextHandler ->
+                            if (showArabicKeypad) {
+                                awaitCancellation()
+                            } else {
+                                nextHandler.startInputMethod(request)
+                            }
+                        }
+                    ) {
+                        OutlinedTextField(
+                            value = textValue,
+                            onValueChange = { textValue = it },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(textFocusRequester),
+                            label = { Text("Callout text (LTR, RTL, Harakat, **focus**)") },
+                            minLines = 2,
+                            maxLines = 4,
+                            textStyle = LocalTextStyle.current.copy(
+                                fontFamily = editorFontFamily,
+                                fontSize = if (editorHasArabic) 17.sp else 15.sp,
+                                lineHeight = ((if (editorHasArabic) 17f else 15f) * editorLineMultiplier).sp,
+                                textDirection = TextDirection.Content
+                            )
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         FilterChip(
-                            selected = option == position,
-                            onClick = { position = option },
-                            label = { Text(option.displayLabel()) }
+                            selected = !showArabicKeypad,
+                            onClick = {
+                                if (showArabicKeypad) {
+                                    showArabicKeypad = false
+                                    pendingShowSystemIme = true
+                                }
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Keyboard,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = { Text("EN ⌨") }
+                        )
+                        FilterChip(
+                            selected = showArabicKeypad,
+                            onClick = {
+                                if (!showArabicKeypad) {
+                                    pendingShowSystemIme = false
+                                    showArabicKeypad = true
+                                } else {
+                                    showArabicKeypad = false
+                                    pendingShowSystemIme = true
+                                }
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Translate,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = { Text("عربي · Harakat") }
+                        )
+                        Spacer(modifier = Modifier.weight(1f))
+                        FilledTonalButton(
+                            onClick = ::applyFocusWrap,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("★ Focus", maxLines = 1)
+                        }
+                    }
+
+                    AnimatedVisibility(visible = showArabicKeypad) {
+                        ArabicKeypadPanel(
+                            fontStyle = arabicFontStyle,
+                            onInsertText = { insertion ->
+                                val res = ArabicKeypadLayout.insertAtCursor(
+                                    text = textValue.text,
+                                    selStart = textValue.selection.start,
+                                    selEnd = textValue.selection.end,
+                                    insertion = insertion
+                                )
+                                textValue = TextFieldValue(
+                                    text = res.text,
+                                    selection = TextRange(res.selectionStart, res.selectionEnd)
+                                )
+                            },
+                            onBackspace = {
+                                val res = ArabicKeypadLayout.backspaceAtCursor(
+                                    text = textValue.text,
+                                    selStart = textValue.selection.start,
+                                    selEnd = textValue.selection.end
+                                )
+                                textValue = TextFieldValue(
+                                    text = res.text,
+                                    selection = TextRange(res.selectionStart, res.selectionEnd)
+                                )
+                            },
+                            onToggleFocusWrap = ::applyFocusWrap,
+                            onSwitchToEnglishKeyboard = {
+                                showArabicKeypad = false
+                                pendingShowSystemIme = true
+                            }
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = badge,
+                        onValueChange = { badge = it },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { state ->
+                                if (state.isFocused && showArabicKeypad) {
+                                    hasToggledKeypadMode = false
+                                    showArabicKeypad = false
+                                }
+                            },
+                        label = { Text("Optional badge (e.g. Tip, Tajweed, ملاحظة)") },
+                        singleLine = true,
+                        textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Content)
+                    )
+
+                    Text(
+                        text = "Screen Position",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        CardPosition.entries.forEach { option ->
+                            FilterChip(
+                                selected = option == position,
+                                onClick = { position = option },
+                                label = { Text(option.displayLabel()) }
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Card Theme",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        CardTheme.entries.forEach { option ->
+                            val isProTheme = option == CardTheme.TAJWEED_GOLD
+                            val locked = isProTheme && !entitlements.canUseTajweedGoldTheme
+                            FilterChip(
+                                selected = option == theme,
+                                onClick = {
+                                    if (locked) {
+                                        onOpenProActivation()
+                                    } else {
+                                        theme = option
+                                    }
+                                },
+                                label = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Text(option.displayLabel())
+                                        if (locked) {
+                                            ProBadgePill(unlocked = false)
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Callout Animation",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        CalloutAnimation.entries.forEach { option ->
+                            val isProAnim = option != CalloutAnimation.POP
+                            val locked = isProAnim && !entitlements.canUseAdvancedTextAnimations
+                            FilterChip(
+                                selected = option == animation,
+                                onClick = {
+                                    if (locked) {
+                                        onOpenProActivation()
+                                    } else {
+                                        animation = option
+                                    }
+                                },
+                                label = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Text(option.displayLabel())
+                                        if (locked) {
+                                            ProBadgePill(unlocked = false)
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                if (!entitlements.canUseAdvancedTextAnimations) {
+                                    if (loopAnimation) {
+                                        loopAnimation = false
+                                    } else {
+                                        onOpenProActivation()
+                                    }
+                                } else {
+                                    loopAnimation = !loopAnimation
+                                }
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Repeat Loop",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                if (!entitlements.canUseAdvancedTextAnimations) {
+                                    ProBadgePill(unlocked = false)
+                                }
+                            }
+                            Text(
+                                text = "Keep animated text & spotlights repeating while visible",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = loopAnimation,
+                            onCheckedChange = { checked ->
+                                if (!entitlements.canUseAdvancedTextAnimations && checked) {
+                                    onOpenProActivation()
+                                } else {
+                                    loopAnimation = checked
+                                }
+                            }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Custom hold duration",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = if (useCustomHold) {
+                                    String.format(Locale.US, "Hold %.1f seconds", customHoldSeconds)
+                                } else {
+                                    "Uses Settings default"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = useCustomHold,
+                            onCheckedChange = { useCustomHold = it }
+                        )
+                    }
+
+                    if (useCustomHold) {
+                        Slider(
+                            value = customHoldSeconds,
+                            onValueChange = { raw ->
+                                customHoldSeconds = ((raw * 2f).roundToInt() / 2f).coerceIn(
+                                    CalloutCard.MIN_HOLD_SECONDS,
+                                    CalloutCard.MAX_HOLD_SECONDS
+                                )
+                            },
+                            valueRange = CalloutCard.MIN_HOLD_SECONDS..CalloutCard.MAX_HOLD_SECONDS
                         )
                     }
                 }
 
-                Text(
-                    text = "Card Theme",
-                    style = MaterialTheme.typography.labelLarge
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    CardTheme.entries.forEach { option ->
-                        FilterChip(
-                            selected = option == theme,
-                            onClick = { theme = option },
-                            label = { Text(option.displayLabel()) }
-                        )
-                    }
-                }
+                HorizontalDivider()
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Custom hold duration",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = if (useCustomHold) {
-                                String.format(Locale.US, "Hold %.1f seconds", customHoldSeconds)
-                            } else {
-                                "Uses Settings default"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel")
                     }
-                    Switch(
-                        checked = useCustomHold,
-                        onCheckedChange = { useCustomHold = it }
-                    )
-                }
-
-                if (useCustomHold) {
-                    Slider(
-                        value = customHoldSeconds,
-                        onValueChange = { raw ->
-                            customHoldSeconds = ((raw * 2f).roundToInt() / 2f).coerceIn(
-                                CalloutCard.MIN_HOLD_SECONDS,
-                                CalloutCard.MAX_HOLD_SECONDS
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            val saved = CalloutCard(
+                                id = existingCard?.id ?: "card-${UUID.randomUUID().toString().take(8)}",
+                                text = textValue.text.trim(),
+                                position = position.toDeckValue(),
+                                theme = theme.toDeckValue(),
+                                holdSeconds = if (useCustomHold) customHoldSeconds else null,
+                                badge = badge.trim().ifBlank { null },
+                                animation = animation.toDeckValue(),
+                                loopAnimation = loopAnimation
                             )
+                            onSave(saved)
                         },
-                        valueRange = CalloutCard.MIN_HOLD_SECONDS..CalloutCard.MAX_HOLD_SECONDS
-                    )
+                        enabled = textValue.text.isNotBlank()
+                    ) {
+                        Text("Save")
+                    }
                 }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val saved = CalloutCard(
-                        id = existingCard?.id ?: "card-${UUID.randomUUID().toString().take(8)}",
-                        text = text.trim(),
-                        position = position.toDeckValue(),
-                        theme = theme.toDeckValue(),
-                        holdSeconds = if (useCustomHold) customHoldSeconds else null,
-                        badge = badge.trim().ifBlank { null }
-                    )
-                    onSave(saved)
-                },
-                enabled = text.isNotBlank()
-            ) {
-                Text("Save")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
             }
         }
-    )
+    }
 }
 
 private data class CardPreviewPalette(
@@ -936,6 +1361,14 @@ private fun CardTheme.previewPalette(): CardPreviewPalette = when (this) {
         badgeText = Color.White,
         cornerDp = 22
     )
+    CardTheme.TAJWEED_GOLD -> CardPreviewPalette(
+        bgColor = Color(0xF21B150C),
+        strokeColor = Color(0xFFD4AF37),
+        textColor = Color(0xFFFFF8E7),
+        badgeBg = Color(0x33D4AF37),
+        badgeText = Color(0xFFFDE68A),
+        cornerDp = 14
+    )
 }
 
 internal fun CardPosition.displayLabel(): String = when (this) {
@@ -948,6 +1381,7 @@ internal fun CardTheme.displayLabel(): String = when (this) {
     CardTheme.DARK_GLASS -> "Dark Glass"
     CardTheme.LIGHT_CARD -> "Light Card"
     CardTheme.ACCENT_PILL -> "Accent Pill"
+    CardTheme.TAJWEED_GOLD -> "Tajweed Gold"
 }
 
 private fun formatIsoTimestamp(iso: String): String {
