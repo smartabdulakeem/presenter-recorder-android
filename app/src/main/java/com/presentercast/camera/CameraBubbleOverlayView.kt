@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
@@ -22,6 +23,9 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewOutlineProvider
+import android.widget.FrameLayout
+import androidx.camera.view.PreviewView
 import com.presentercast.settings.BackgroundMode
 import com.presentercast.settings.CameraLayoutMode
 import com.presentercast.settings.CameraResolution
@@ -33,15 +37,17 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * Hardware-accelerated floating camera overlay supporting classic floating bubbles (`CIRCLE`,
- * `BOX`, `PORTRAIT_CAPSULE`, `BORDERLESS_CUTOUT`) as well as Pro Social-Media Reaction layouts
- * (`HALF_TOP`, `HALF_BOTTOM`, `CORNER_LARGE`) with draggable split-height handle, 1-tap
- * Expand/Shrink button, accent/voice-reactive rings, and multilingual presenter label pill.
+ * Dual-mode floating camera overlay container:
+ * 1. **Direct Camera Lens Mode (`BackgroundMode.ORIGINAL`)**: Hosts a hardware-accelerated
+ *    CameraX [PreviewView] (`TextureView` GPU surface, zero-CPU pixel copies, zero MediaPipe)
+ *    clipped cleanly via GPU [ViewOutlineProvider] so the phone stays cool like the stock camera.
+ * 2. **AI Background Mode (`CUTOUT`, `SOLID_COLOR`, `BLUR`)**: Hides [previewView] and renders
+ *    throttled segmented ARGB bitmaps on the lightweight chrome overlay canvas.
  */
 class CameraBubbleOverlayView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null
-) : View(context, attrs) {
+) : FrameLayout(context, attrs) {
 
     private enum class TouchMode {
         NONE,
@@ -56,6 +62,70 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
     var onSplitDragBy: ((dyPx: Int) -> Unit)? = null
     var onSplitDragFinished: (() -> Unit)? = null
     var onExpandShrinkTapped: (() -> Unit)? = null
+
+    val previewView: PreviewView = PreviewView(context).apply {
+        // COMPATIBLE uses TextureView under the hood so it works seamlessly inside WindowManager
+        // TYPE_APPLICATION_OVERLAY windows, clips cleanly with ViewOutlineProvider, and is captured
+        // cleanly by MediaProjection screen recordings with zero CPU pixel processing.
+        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        scaleType = PreviewView.ScaleType.FILL_CENTER
+        clipToOutline = true
+        isClickable = false
+        isFocusable = false
+        visibility = View.VISIBLE
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                val w = view.width
+                val h = view.height
+                if (w <= 0 || h <= 0) return
+                when (state.layoutMode) {
+                    CameraLayoutMode.BUBBLE -> {
+                        when (state.shape) {
+                            CameraShape.CIRCLE -> outline.setOval(0, 0, w, h)
+                            CameraShape.BOX -> {
+                                val r = minOf(w, h) * BOX_CORNER_RATIO
+                                outline.setRoundRect(0, 0, w, h, r)
+                            }
+                            CameraShape.PORTRAIT_CAPSULE -> {
+                                val r = minOf(w, h) * 0.5f
+                                outline.setRoundRect(0, 0, w, h, r)
+                            }
+                            CameraShape.BORDERLESS_CUTOUT -> {
+                                val r = minOf(w, h) * 0.16f
+                                outline.setRoundRect(0, 0, w, h, r)
+                            }
+                        }
+                    }
+
+                    CameraLayoutMode.HALF_TOP -> {
+                        val r = minOf(dpToPx(REACTION_CORNER_DP), w * 0.12f, h * 0.25f)
+                        outline.setRoundRect(0, -r.roundToInt(), w, h, r)
+                    }
+
+                    CameraLayoutMode.HALF_BOTTOM -> {
+                        val r = minOf(dpToPx(REACTION_CORNER_DP), w * 0.12f, h * 0.25f)
+                        outline.setRoundRect(0, 0, w, h + r.roundToInt(), r)
+                    }
+
+                    CameraLayoutMode.CORNER_LARGE -> {
+                        val r = minOf(dpToPx(REACTION_CORNER_DP), w * 0.18f, h * 0.18f)
+                        outline.setRoundRect(0, 0, w, h, r)
+                    }
+                }
+            }
+        }
+    }
+
+    private val chromeView: View = object : View(context) {
+        override fun onDraw(canvas: Canvas) {
+            drawChromeOverlay(canvas)
+        }
+    }.apply {
+        isClickable = false
+        isFocusable = false
+    }
+
+    private var directLensActive: Boolean = true
 
     private var state: CameraBubbleState = CameraBubbleState(
         shape = CameraShape.CIRCLE,
@@ -73,7 +143,7 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         zoomRatio = 1f,
         exposureCompensation = 0,
         resolution = CameraResolution.P480,
-        fpsCap = 30,
+        fpsCap = 24,
         layoutMode = CameraLayoutMode.BUBBLE,
         splitFraction = CameraLayoutGeometry.DEFAULT_SPLIT_FRACTION,
         reactionLayoutUnlocked = false
@@ -223,7 +293,25 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
     init {
         isClickable = true
         isFocusable = false
+        clipChildren = false
+        clipToPadding = false
+        setWillNotDraw(true)
+
+        addView(previewView, LayoutParams(1, 1))
+        addView(chromeView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         recomputeMetricsAndLayout()
+    }
+
+    fun setDirectLensActive(active: Boolean) {
+        if (directLensActive == active) return
+        directLensActive = active
+        previewView.visibility = if (active) View.VISIBLE else View.GONE
+        if (active) {
+            releaseBitmapsOnly()
+            applyPreviewMirrorTransform()
+            previewView.invalidateOutline()
+        }
+        chromeView.invalidate()
     }
 
     fun setExplicitDimensions(widthPx: Int, heightPx: Int) {
@@ -252,32 +340,35 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
             newState.presenterLabelEnabled != state.presenterLabelEnabled
 
         state = newState
+        applyPreviewMirrorTransform()
+        previewView.invalidateOutline()
+
         if (sizeChanged || labelChanged) {
             recomputeMetricsAndLayout()
         } else {
             rebuildRingShaderIfNeeded()
-            invalidate()
+            chromeView.invalidate()
         }
     }
 
     fun setVoiceLevel(level: Float) {
         val clamped = if (level.isFinite()) level.coerceIn(0f, 1f) else 0f
-        if (abs(clamped - targetVoiceLevel) > 0.005f || (clamped == 0f && targetVoiceLevel != 0f)) {
+        if (abs(clamped - targetVoiceLevel) > 0.01f || (clamped == 0f && targetVoiceLevel != 0f)) {
             targetVoiceLevel = clamped
             if (state.ringStyle == CameraRingStyle.VOICE_REACTIVE) {
-                postInvalidateOnAnimation()
+                chromeView.postInvalidateOnAnimation()
             }
         }
     }
 
     /**
-     * Thread-safe, allocation-free frame submission from the camera worker executor.
+     * Thread-safe, allocation-free frame submission used ONLY in AI Background modes.
      */
     fun updateFramePixels(argb: IntArray, width: Int, height: Int) {
-        if (isDisposed || width <= 0 || height <= 0 || argb.size < width * height) return
+        if (isDisposed || directLensActive || width <= 0 || height <= 0 || argb.size < width * height) return
 
         synchronized(writeLock) {
-            if (isDisposed) return
+            if (isDisposed || directLensActive) return
             var writeBmp = backBitmap
             if (writeBmp == null || writeBmp.isRecycled || writeBmp.width != width || writeBmp.height != height) {
                 writeBmp?.recycle()
@@ -290,17 +381,22 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
             writeBmp.setPixels(argb, 0, width, 0, 0, width, height)
 
             synchronized(frameLock) {
-                if (isDisposed) return
+                if (isDisposed || directLensActive) return
                 val previousFront = frontBitmap
                 frontBitmap = writeBmp
                 backBitmap = previousFront
             }
         }
-        postInvalidateOnAnimation()
+        chromeView.postInvalidateOnAnimation()
     }
 
     fun clearFrame() {
         isDisposed = true
+        releaseBitmapsOnly()
+        chromeView.postInvalidate()
+    }
+
+    private fun releaseBitmapsOnly() {
         synchronized(writeLock) {
             synchronized(frameLock) {
                 frontBitmap?.recycle()
@@ -309,18 +405,43 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
             backBitmap?.recycle()
             backBitmap = null
         }
-        postInvalidate()
+    }
+
+    private fun applyPreviewMirrorTransform() {
+        // CameraX PreviewView already mirrors front cameras automatically; adjust only when
+        // the user flips the mirror preference relative to the lens default.
+        val needsFlipX = if (state.useFrontCamera) !state.mirror else state.mirror
+        previewView.scaleX = if (needsFlipX) -1f else 1f
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = resolveSize(desiredWidthPx, widthMeasureSpec)
         val h = resolveSize(desiredHeightPx, heightMeasureSpec)
         setMeasuredDimension(w, h)
+
+        val pvW = frameRect.width().roundToInt().coerceAtLeast(1)
+        val pvH = frameRect.height().roundToInt().coerceAtLeast(1)
+        previewView.measure(
+            MeasureSpec.makeMeasureSpec(pvW, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(pvH, MeasureSpec.EXACTLY)
+        )
+        chromeView.measure(
+            MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY)
+        )
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        val w = right - left
+        val h = bottom - top
         rebuildGeometry(w.toFloat(), h.toFloat())
+        val fl = frameRect.left.roundToInt()
+        val ft = frameRect.top.roundToInt()
+        val fr = frameRect.right.roundToInt().coerceAtLeast(fl + 1)
+        val fb = frameRect.bottom.roundToInt().coerceAtLeast(ft + 1)
+        previewView.layout(fl, ft, fr, fb)
+        previewView.invalidateOutline()
+        chromeView.layout(0, 0, w, h)
     }
 
     override fun onAttachedToWindow() {
@@ -332,6 +453,8 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         clearFrame()
         super.onDetachedFromWindow()
     }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean = true
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -482,14 +605,12 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         return true
     }
 
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-
+    private fun drawChromeOverlay(canvas: Canvas) {
         if (state.ringStyle == CameraRingStyle.VOICE_REACTIVE) {
             val delta = targetVoiceLevel - smoothedVoiceLevel
-            if (abs(delta) > 0.005f) {
+            if (abs(delta) > 0.01f) {
                 smoothedVoiceLevel += delta * 0.32f
-                postInvalidateOnAnimation()
+                chromeView.postInvalidateOnAnimation()
             } else {
                 smoothedVoiceLevel = targetVoiceLevel
             }
@@ -497,39 +618,43 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
             smoothedVoiceLevel = 0f
         }
 
-        val isTrueCutout = state.shape == CameraShape.BORDERLESS_CUTOUT &&
+        val isTrueCutout = !directLensActive &&
+            state.shape == CameraShape.BORDERLESS_CUTOUT &&
             state.backgroundMode == BackgroundMode.CUTOUT
 
-        val saveCount = canvas.save()
-        if (!isTrueCutout) {
-            canvas.clipPath(clipPath)
-            if (state.backgroundMode != BackgroundMode.CUTOUT) {
-                placeholderPaint.color = if (state.backgroundMode == BackgroundMode.SOLID_COLOR) {
-                    state.solidBgColorArgb
-                } else {
-                    0xDD111827.toInt()
-                }
-                canvas.drawRect(frameRect, placeholderPaint)
-            }
-        }
-
-        synchronized(frameLock) {
-            val bmp = frontBitmap
-            if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
-                computeCenterCropSrcRect(bmp.width, bmp.height, frameRect, srcRect)
-                dstRect.set(frameRect)
-                canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
-            } else if (isTrueCutout || (isReactionMode() && state.backgroundMode == BackgroundMode.CUTOUT)) {
-                placeholderPaint.color = 0x77111827
-                if (isReactionMode()) {
+        // When using Direct Lens Mode (ORIGINAL), TextureView renders the hardware camera frame directly!
+        if (!directLensActive) {
+            val saveCount = canvas.save()
+            if (!isTrueCutout) {
+                canvas.clipPath(clipPath)
+                if (state.backgroundMode != BackgroundMode.CUTOUT) {
+                    placeholderPaint.color = if (state.backgroundMode == BackgroundMode.SOLID_COLOR) {
+                        state.solidBgColorArgb
+                    } else {
+                        0xDD111827.toInt()
+                    }
                     canvas.drawRect(frameRect, placeholderPaint)
-                } else {
-                    val radius = minOf(frameRect.width(), frameRect.height()) * 0.18f
-                    canvas.drawRoundRect(frameRect, radius, radius, placeholderPaint)
                 }
             }
+
+            synchronized(frameLock) {
+                val bmp = frontBitmap
+                if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
+                    computeCenterCropSrcRect(bmp.width, bmp.height, frameRect, srcRect)
+                    dstRect.set(frameRect)
+                    canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
+                } else if (isTrueCutout || (isReactionMode() && state.backgroundMode == BackgroundMode.CUTOUT)) {
+                    placeholderPaint.color = 0x77111827
+                    if (isReactionMode()) {
+                        canvas.drawRect(frameRect, placeholderPaint)
+                    } else {
+                        val radius = minOf(frameRect.width(), frameRect.height()) * 0.18f
+                        canvas.drawRoundRect(frameRect, radius, radius, placeholderPaint)
+                    }
+                }
+            }
+            canvas.restoreToCount(saveCount)
         }
-        canvas.restoreToCount(saveCount)
 
         if (isTrueCutout) {
             drawBorderlessVoiceBarIfNeeded(canvas)
@@ -768,14 +893,12 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         val arm = expandShrinkVisualRect.width() * 0.24f
         val head = dpToPx(3.6f)
         if (state.layoutMode == CameraLayoutMode.BUBBLE) {
-            // Outward diagonal arrows (Expand ⤢)
             canvas.drawLine(cx - arm, cy + arm, cx + arm, cy - arm, expandButtonIconPaint)
             canvas.drawLine(cx + arm, cy - arm, cx + arm - head, cy - arm, expandButtonIconPaint)
             canvas.drawLine(cx + arm, cy - arm, cx + arm, cy - arm + head, expandButtonIconPaint)
             canvas.drawLine(cx - arm, cy + arm, cx - arm + head, cy + arm, expandButtonIconPaint)
             canvas.drawLine(cx - arm, cy + arm, cx - arm, cy + arm - head, expandButtonIconPaint)
         } else {
-            // Inward diagonal arrows (Shrink ⤡)
             val gap = dpToPx(1.6f)
             canvas.drawLine(cx + arm, cy - arm, cx + gap, cy - gap, expandButtonIconPaint)
             canvas.drawLine(cx + gap, cy - gap, cx + gap + head, cy - gap, expandButtonIconPaint)
@@ -794,16 +917,11 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
             horizontalPaddingPx = 0f
             topPaddingPx = 0f
             rebuildLabelLayoutIfNeeded()
-
-            if (explicitWidthPx != desiredWidthPx || explicitHeightPx != desiredHeightPx) {
-                desiredWidthPx = explicitWidthPx
-                desiredHeightPx = explicitHeightPx
-                requestLayout()
-            }
-            if (width > 0 && height > 0) {
-                rebuildGeometry(width.toFloat(), height.toFloat())
-            }
-            invalidate()
+            desiredWidthPx = explicitWidthPx
+            desiredHeightPx = explicitHeightPx
+            rebuildGeometry(desiredWidthPx.toFloat(), desiredHeightPx.toFloat())
+            requestLayout()
+            chromeView.invalidate()
             return
         }
 
@@ -845,18 +963,11 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
             0f
         }
 
-        val nextW = (bubbleWidthPx + outerPad * 2f).roundToInt().coerceAtLeast(1)
-        val nextH = (bubbleHeightPx + outerPad * 2f + labelExtraBottom).roundToInt().coerceAtLeast(1)
-
-        if (nextW != desiredWidthPx || nextH != desiredHeightPx) {
-            desiredWidthPx = nextW
-            desiredHeightPx = nextH
-            requestLayout()
-        }
-        if (width > 0 && height > 0) {
-            rebuildGeometry(width.toFloat(), height.toFloat())
-        }
-        invalidate()
+        desiredWidthPx = (bubbleWidthPx + outerPad * 2f).roundToInt().coerceAtLeast(1)
+        desiredHeightPx = (bubbleHeightPx + outerPad * 2f + labelExtraBottom).roundToInt().coerceAtLeast(1)
+        rebuildGeometry(desiredWidthPx.toFloat(), desiredHeightPx.toFloat())
+        requestLayout()
+        chromeView.invalidate()
     }
 
     private fun rebuildGeometry(viewW: Float, viewH: Float) {
@@ -940,13 +1051,11 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
                 (frameRect.right - inset) to (frameRect.top + inset)
             }
             CameraLayoutMode.HALF_TOP -> {
-                // Keep clear of Android status bar (~36dp) and bottom split-resize handle
                 (frameRect.right - dpToPx(22f)) to dpToPx(48f).coerceAtMost(
                     (viewH - dpToPx(36f)).coerceAtLeast(minCenterY)
                 )
             }
             CameraLayoutMode.HALF_BOTTOM -> {
-                // Keep clear of top split-resize handle touch zone (0..30dp)
                 (frameRect.right - dpToPx(22f)) to dpToPx(48f)
             }
             CameraLayoutMode.CORNER_LARGE -> {

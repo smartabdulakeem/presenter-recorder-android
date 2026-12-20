@@ -81,7 +81,7 @@ data class AppSettings(
     // 2. Pop-Up Writer & Decks
     val autoPauseWhileTyping: Boolean = true,
     val autoPauseOnMenu: Boolean = true,
-    val calloutHoldSeconds: Float = 3.5f,
+    val calloutHoldSeconds: Float = 5.0f,
     val calloutManualDismiss: Boolean = false,
     val defaultCardTheme: CardTheme = CardTheme.DARK_GLASS,
     val defaultCardPosition: CardPosition = CardPosition.BOTTOM,
@@ -153,7 +153,7 @@ data class AppSettings(
     fun clamped(): AppSettings = copy(
         fadeHoldSeconds = fadeHoldSeconds.clampFinite(1.0f, 10.0f, 2.0f),
         defaultStrokeWidthDp = defaultStrokeWidthDp.clampFinite(1.0f, 24.0f, 4.0f),
-        calloutHoldSeconds = calloutHoldSeconds.clampFinite(2.0f, 10.0f, 3.5f),
+        calloutHoldSeconds = calloutHoldSeconds.clampFinite(2.0f, 10.0f, 5.0f),
         popSfxVolume = popSfxVolume.clampFinite(0.0f, 1.0f, 0.8f),
         cameraRingWidthDp = cameraRingWidthDp.clampFinite(0.5f, 16.0f, 3.0f),
         cameraFpsCap = snapToNearest(cameraFpsCap, ALLOWED_CAMERA_FPS),

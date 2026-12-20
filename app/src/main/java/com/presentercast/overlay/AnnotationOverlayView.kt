@@ -552,7 +552,10 @@ class AnnotationOverlayView @JvmOverloads constructor(
                 drawLivePreview(canvas)
             }
 
-            if (isDrawing || activeAnnotations.isNotEmpty()) {
+            val needsNextFrame = isDrawing || quickExiting || activeAnnotations.any {
+                !it.pinned || it.shape is RecognizedShape.PulseRing
+            }
+            if (needsNextFrame) {
                 postInvalidateOnAnimation()
             }
         }
@@ -949,17 +952,17 @@ class AnnotationOverlayView @JvmOverloads constructor(
 }
 
 internal fun AnnotationTool.shortLabel(): String = when (this) {
-    AnnotationTool.SMART_AUTO -> "Smart"
-    AnnotationTool.STRAIGHT_ARROW -> "Arrow"
-    AnnotationTool.CURVED_ARROW -> "Curved"
-    AnnotationTool.CIRCLE_ARROW -> "Circle→"
-    AnnotationTool.CIRCLE_OVAL -> "Circle"
-    AnnotationTool.UNDERLINE -> "Underline"
-    AnnotationTool.HIGHLIGHTER -> "Marker"
-    AnnotationTool.BOX -> "Box"
-    AnnotationTool.DOUBLE_ARROW -> "Double↔"
-    AnnotationTool.SPOTLIGHT -> "Spotlight"
-    AnnotationTool.STEP_BADGE -> "Step 1·2·3"
-    AnnotationTool.CHECK_STAMP -> "Check ✓"
-    AnnotationTool.CROSS_STAMP -> "Cross ✕"
+    AnnotationTool.SMART_AUTO -> "✦ Smart"
+    AnnotationTool.STRAIGHT_ARROW -> "↗ Arrow"
+    AnnotationTool.CURVED_ARROW -> "⤴ Curved"
+    AnnotationTool.CIRCLE_ARROW -> "◎→ Circ→"
+    AnnotationTool.CIRCLE_OVAL -> "◯ Circle"
+    AnnotationTool.UNDERLINE -> "▁ Line"
+    AnnotationTool.HIGHLIGHTER -> "▰ Marker"
+    AnnotationTool.BOX -> "▢ Box"
+    AnnotationTool.DOUBLE_ARROW -> "↔ Double"
+    AnnotationTool.SPOTLIGHT -> "◉ Spot"
+    AnnotationTool.STEP_BADGE -> "① Steps"
+    AnnotationTool.CHECK_STAMP -> "✓ Check"
+    AnnotationTool.CROSS_STAMP -> "✕ Cross"
 }

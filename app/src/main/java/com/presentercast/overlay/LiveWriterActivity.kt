@@ -19,6 +19,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -32,7 +33,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.presentercast.PresenterCastApp
+import com.presentercast.security.ProEntitlements
+import com.presentercast.security.ProLicenseManager
 import com.presentercast.settings.ArabicFontStyle
+import com.presentercast.settings.CalloutAnimation
+import com.presentercast.settings.CardTheme
 import com.presentercast.text.ArabicKeypadLayout
 import com.presentercast.text.ArabicKeypadView
 import com.presentercast.text.ArabicTypography
@@ -41,11 +46,11 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
 /**
- * Translucent bottom-sheet Activity for entering live multilingual callouts mid-recording.
+ * Translucent bottom-sheet Activity for entering or editing live multilingual callouts mid-recording.
  *
- * Reliably focuses Android's IME soft keyboard over external apps, handles RTL/BiDi input via
- * `TEXT_DIRECTION_FIRST_STRONG_LTR`, optionally saves into the active deck, and notifies
- * [PresenterOverlayService] on **Pop!** or **Cancel/Back** so auto-paused recordings resume cleanly.
+ * Runs in an isolated empty-affinity task (`android:taskAffinity=""` + `FLAG_ACTIVITY_MULTIPLE_TASK`)
+ * so closing it returns straight to the app being recorded without pulling `MainActivity` forward.
+ * Includes inline Animation, Theme, Loop, and Pin (Stay) controls plus the built-in Arabic+Harakat keypad.
  */
 class LiveWriterActivity : ComponentActivity() {
 
@@ -53,11 +58,28 @@ class LiveWriterActivity : ComponentActivity() {
     private lateinit var saveToDeckCheck: CheckBox
     private lateinit var keyboardModeBtn: TextView
     private lateinit var focusWrapBtn: TextView
+    private lateinit var loopToggleBtn: TextView
+    private lateinit var pinToggleBtn: TextView
     private lateinit var arabicKeypadView: ArabicKeypadView
+
+    private val animChips = LinkedHashMap<CalloutAnimation, TextView>()
+    private val themeChips = LinkedHashMap<CardTheme, TextView>()
+
     private var notifiedService = false
     private var targetDeckId: String? = null
     private var isArabicKeypadVisible = false
     private var currentArabicFontStyle: ArabicFontStyle = ArabicFontStyle.AMIRI_QURAN
+    private var currentEntitlements: ProEntitlements = ProLicenseManager.resolveEntitlements(
+        com.presentercast.settings.AppSettings()
+    )
+    private var lastAppliedFontStyle: ArabicFontStyle? = null
+    private var lastAppliedArabicState: Boolean? = null
+
+    private var selectedAnimation: CalloutAnimation = CalloutAnimation.POP
+    private var selectedTheme: CardTheme = CardTheme.DARK_GLASS
+    private var selectedLoop: Boolean = false
+    private var selectedPinned: Boolean = false
+    private var userPickedStyleOverrides: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,6 +98,21 @@ class LiveWriterActivity : ComponentActivity() {
         val autoPauseWhileTyping = intent.getBooleanExtra(EXTRA_AUTO_PAUSE_WHILE_TYPING, true)
         val passedDeckId = intent.getStringExtra(EXTRA_CURRENT_DECK_ID)?.takeIf { it.isNotBlank() }
         val passedDeckTitle = intent.getStringExtra(EXTRA_CURRENT_DECK_TITLE)?.takeIf { it.isNotBlank() }
+        val initialText = intent.getStringExtra(EXTRA_INITIAL_TEXT).orEmpty()
+        val initialAnimName = intent.getStringExtra(EXTRA_INITIAL_ANIMATION)
+        val initialThemeName = intent.getStringExtra(EXTRA_INITIAL_THEME)
+        val hasExplicitInitialStyle = initialAnimName != null || initialThemeName != null
+        if (hasExplicitInitialStyle) {
+            userPickedStyleOverrides = true
+            initialAnimName?.let { name ->
+                selectedAnimation = runCatching { CalloutAnimation.valueOf(name) }.getOrDefault(CalloutAnimation.POP)
+            }
+            initialThemeName?.let { name ->
+                selectedTheme = runCatching { CardTheme.valueOf(name) }.getOrDefault(CardTheme.DARK_GLASS)
+            }
+            selectedLoop = intent.getBooleanExtra(EXTRA_INITIAL_LOOP, false)
+            selectedPinned = intent.getBooleanExtra(EXTRA_INITIAL_PINNED, false)
+        }
         targetDeckId = passedDeckId ?: PresenterOverlayService.QUICK_NOTES_DECK_ID
 
         val root = FrameLayout(this).apply {
@@ -106,7 +143,11 @@ class LiveWriterActivity : ComponentActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val title = TextView(this).apply {
-            text = if (autoPauseWhileTyping) "Live Callout (Paused)" else "Live Callout (Live-Type)"
+            text = when {
+                initialText.isNotBlank() -> "Edit Pop-Up Callout"
+                autoPauseWhileTyping -> "Live Callout (Paused)"
+                else -> "Live Callout (Live-Type)"
+            }
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setTypeface(typeface, Typeface.BOLD)
@@ -121,7 +162,7 @@ class LiveWriterActivity : ComponentActivity() {
         }
         header.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         header.addView(cancelBtn)
-        sheet.addView(header, matchWrapWithBottomMargin(dpToPx(10)))
+        sheet.addView(header, matchWrapWithBottomMargin(dpToPx(8)))
 
         inputField = EditText(this).apply {
             hint = "Type callout in any language…"
@@ -138,12 +179,16 @@ class LiveWriterActivity : ComponentActivity() {
             maxLines = 4
             setHorizontallyScrolling(false)
             imeOptions = EditorInfo.IME_ACTION_SEND
-            setPadding(dpToPx(14), dpToPx(12), dpToPx(14), dpToPx(12))
+            setPadding(dpToPx(14), dpToPx(11), dpToPx(14), dpToPx(11))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dpToPxF(14f)
                 setColor(0xFF1E293B.toInt())
                 setStroke(dpToPx(1), 0x4438BDF8)
+            }
+            if (initialText.isNotBlank()) {
+                setText(initialText)
+                setSelection(initialText.length)
             }
             setOnClickListener {
                 if (isArabicKeypadVisible) {
@@ -154,7 +199,7 @@ class LiveWriterActivity : ComponentActivity() {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
                 override fun afterTextChanged(s: Editable?) {
-                    applyInputTypography()
+                    applyInputTypography(force = false)
                 }
             })
             setOnEditorActionListener { _, actionId, _ ->
@@ -167,6 +212,76 @@ class LiveWriterActivity : ComponentActivity() {
             }
         }
         sheet.addView(inputField, matchWrapWithBottomMargin(dpToPx(8)))
+
+        // Quick Style Strip: Animation Picker
+        val animScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val animRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val animLabels = listOf(
+            CalloutAnimation.POP to "✨ Pop",
+            CalloutAnimation.TYPEWRITER to "⌨ Type",
+            CalloutAnimation.WORD_SPOTLIGHT to "🔦 Spot",
+            CalloutAnimation.PULSE_LOOP to "💓 Pulse",
+            CalloutAnimation.FLOAT_BOUNCE to "🎈 Float",
+            CalloutAnimation.KINETIC_DROP to "⬇ Drop",
+            CalloutAnimation.FOCUS_PART to "⭐ Focus"
+        )
+        animLabels.forEachIndexed { idx, (anim, label) ->
+            val chip = createMiniChip(label) {
+                userPickedStyleOverrides = true
+                selectedAnimation = anim
+                if (anim == CalloutAnimation.PULSE_LOOP || anim == CalloutAnimation.FLOAT_BOUNCE) {
+                    selectedLoop = true
+                }
+                refreshStyleChips()
+            }
+            animChips[anim] = chip
+            animRow.addView(chip, wrapEndMargin(if (idx == animLabels.lastIndex) 0 else dpToPx(6)))
+        }
+        animScroll.addView(animRow)
+        sheet.addView(animScroll, matchWrapWithBottomMargin(dpToPx(6)))
+
+        // Quick Theme + Loop + Pin Strip
+        val themeScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val themeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val themeLabels = listOf(
+            CardTheme.DARK_GLASS to "🌑 Dark",
+            CardTheme.LIGHT_CARD to "☀ Light",
+            CardTheme.ACCENT_PILL to "🔵 Blue",
+            CardTheme.TAJWEED_GOLD to "🕌 Gold"
+        )
+        themeLabels.forEach { (theme, label) ->
+            val chip = createMiniChip(label) {
+                userPickedStyleOverrides = true
+                selectedTheme = theme
+                refreshStyleChips()
+            }
+            themeChips[theme] = chip
+            themeRow.addView(chip, wrapEndMargin(dpToPx(6)))
+        }
+        loopToggleBtn = createMiniChip("↻ Loop") {
+            userPickedStyleOverrides = true
+            selectedLoop = !selectedLoop
+            refreshStyleChips()
+        }
+        pinToggleBtn = createMiniChip("📌 Stay") {
+            userPickedStyleOverrides = true
+            selectedPinned = !selectedPinned
+            refreshStyleChips()
+        }
+        themeRow.addView(loopToggleBtn, wrapEndMargin(dpToPx(6)))
+        themeRow.addView(pinToggleBtn, wrapEndMargin(0))
+        themeScroll.addView(themeRow)
+        sheet.addView(themeScroll, matchWrapWithBottomMargin(dpToPx(8)))
 
         val toolbarRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -200,22 +315,8 @@ class LiveWriterActivity : ComponentActivity() {
             }
             setOnClickListener { applyFocusWrap() }
         }
-        toolbarRow.addView(
-            keyboardModeBtn,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dpToPx(8)
-            }
-        )
-        toolbarRow.addView(
-            focusWrapBtn,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        )
+        toolbarRow.addView(keyboardModeBtn, wrapEndMargin(dpToPx(8)))
+        toolbarRow.addView(focusWrapBtn, wrapEndMargin(0))
         sheet.addView(toolbarRow, matchWrapWithBottomMargin(dpToPx(8)))
 
         val footer = LinearLayout(this).apply {
@@ -235,7 +336,7 @@ class LiveWriterActivity : ComponentActivity() {
         }
 
         val popButton = TextView(this).apply {
-            text = "Pop!"
+            text = if (initialText.isNotBlank()) "Update!" else "Pop!"
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -249,9 +350,12 @@ class LiveWriterActivity : ComponentActivity() {
             setOnClickListener { submitAndPop() }
         }
 
-        footer.addView(saveToDeckCheck, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginEnd = dpToPx(10)
-        })
+        footer.addView(
+            saveToDeckCheck,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dpToPx(10)
+            }
+        )
         footer.addView(popButton)
         sheet.addView(footer, matchWrapWithBottomMargin(dpToPx(8)))
 
@@ -282,6 +386,7 @@ class LiveWriterActivity : ComponentActivity() {
         sheet.addView(arabicKeypadView, matchWrapWithBottomMargin(0))
 
         updateKeyboardModeToggleStyle()
+        refreshStyleChips()
 
         val sheetScroller = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
@@ -314,8 +419,7 @@ class LiveWriterActivity : ComponentActivity() {
         }
 
         setContentView(root)
-
-        observeArabicFontSetting()
+        observeSettings()
 
         onBackPressedDispatcher.addCallback(
             this,
@@ -331,24 +435,95 @@ class LiveWriterActivity : ComponentActivity() {
         }
     }
 
-    private fun observeArabicFontSetting() {
+    private fun observeSettings() {
         val settingsRepo = (applicationContext as? PresenterCastApp)?.container?.settingsRepository ?: return
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 settingsRepo.settings.collect { settings ->
                     currentArabicFontStyle = settings.arabicFontStyle
+                    currentEntitlements = ProLicenseManager.resolveEntitlements(settings)
+                    if (!userPickedStyleOverrides) {
+                        selectedAnimation = if (currentEntitlements.canUseAdvancedTextAnimations) {
+                            settings.defaultCalloutAnimation
+                        } else {
+                            CalloutAnimation.POP
+                        }
+                        selectedTheme = if (
+                            settings.defaultCardTheme == CardTheme.TAJWEED_GOLD &&
+                            !currentEntitlements.canUseTajweedGoldTheme
+                        ) {
+                            CardTheme.DARK_GLASS
+                        } else {
+                            settings.defaultCardTheme
+                        }
+                        selectedLoop = settings.calloutLoopAnimation &&
+                            currentEntitlements.canUseAdvancedTextAnimations
+                        selectedPinned = settings.calloutManualDismiss
+                    }
                     arabicKeypadView.setFontStyle(currentArabicFontStyle)
-                    applyInputTypography()
+                    applyInputTypography(force = false)
+                    refreshStyleChips()
                 }
             }
         }
     }
 
-    private fun applyInputTypography() {
+    private fun refreshStyleChips() {
+        for ((anim, chip) in animChips) {
+            val active = anim == selectedAnimation
+            val locked = anim != CalloutAnimation.POP && !currentEntitlements.canUseAdvancedTextAnimations
+            chip.background = miniChipBg(
+                fillColor = when {
+                    active -> 0xFF2563EB.toInt()
+                    locked -> 0x1A78350F
+                    else -> 0x22FFFFFF
+                },
+                strokeColor = if (active) 0xFF93C5FD.toInt() else 0x26FFFFFF
+            )
+            chip.setTextColor(
+                when {
+                    active -> Color.WHITE
+                    locked -> 0xFFFCD34D.toInt()
+                    else -> 0xFFCBD5E1.toInt()
+                }
+            )
+        }
+        for ((theme, chip) in themeChips) {
+            val active = theme == selectedTheme
+            val locked = theme == CardTheme.TAJWEED_GOLD && !currentEntitlements.canUseTajweedGoldTheme
+            chip.background = miniChipBg(
+                fillColor = when {
+                    active -> 0xFF0284C7.toInt()
+                    locked -> 0x1A78350F
+                    else -> 0x22FFFFFF
+                },
+                strokeColor = if (active) 0xFF7DD3FC.toInt() else 0x26FFFFFF
+            )
+            chip.setTextColor(if (active) Color.WHITE else 0xFFCBD5E1.toInt())
+        }
+        loopToggleBtn.background = miniChipBg(
+            fillColor = if (selectedLoop) 0xFF059669.toInt() else 0x22FFFFFF,
+            strokeColor = if (selectedLoop) 0xFF6EE7B7.toInt() else 0x26FFFFFF
+        )
+        loopToggleBtn.setTextColor(if (selectedLoop) Color.WHITE else 0xFFCBD5E1.toInt())
+
+        pinToggleBtn.background = miniChipBg(
+            fillColor = if (selectedPinned) 0xFFD97706.toInt() else 0x22FFFFFF,
+            strokeColor = if (selectedPinned) 0xFFFCD34D.toInt() else 0x26FFFFFF
+        )
+        pinToggleBtn.setTextColor(if (selectedPinned) Color.WHITE else 0xFFCBD5E1.toInt())
+    }
+
+    private fun applyInputTypography(force: Boolean) {
         val text = inputField.text?.toString().orEmpty()
         val useArabicFont = isArabicKeypadVisible ||
             ArabicTypography.containsArabic(text) ||
             ArabicTypography.containsHarakat(text)
+        if (!force && useArabicFont == lastAppliedArabicState && currentArabicFontStyle == lastAppliedFontStyle) {
+            return
+        }
+        lastAppliedArabicState = useArabicFont
+        lastAppliedFontStyle = currentArabicFontStyle
         if (useArabicFont) {
             inputField.typeface = ArabicTypography.resolveTypeface(
                 context = this,
@@ -370,7 +545,7 @@ class LiveWriterActivity : ComponentActivity() {
         hideKeyboard()
         arabicKeypadView.visibility = View.VISIBLE
         updateKeyboardModeToggleStyle()
-        applyInputTypography()
+        applyInputTypography(force = true)
         inputField.requestFocus()
     }
 
@@ -388,7 +563,7 @@ class LiveWriterActivity : ComponentActivity() {
             )
         }
         updateKeyboardModeToggleStyle()
-        applyInputTypography()
+        applyInputTypography(force = true)
         showEnglishKeyboard()
     }
 
@@ -436,7 +611,12 @@ class LiveWriterActivity : ComponentActivity() {
     }
 
     private fun applyKeypadEdit(result: KeypadEditResult) {
-        inputField.setText(result.text)
+        val editable = inputField.text
+        if (editable != null) {
+            editable.replace(0, editable.length, result.text)
+        } else {
+            inputField.setText(result.text)
+        }
         val safeStart = result.selectionStart.coerceIn(0, result.text.length)
         val safeEnd = result.selectionEnd.coerceIn(0, result.text.length)
         inputField.setSelection(safeStart, safeEnd)
@@ -474,7 +654,17 @@ class LiveWriterActivity : ComponentActivity() {
         hideKeyboard()
         notifiedService = true
         val saveDeckId = if (saveToDeckCheck.isChecked) targetDeckId else null
-        dispatchToOverlayService(PresenterOverlayService.popLiveCalloutIntent(this, text, saveDeckId))
+        dispatchToOverlayService(
+            PresenterOverlayService.popLiveCalloutIntent(
+                context = this,
+                text = text,
+                saveToDeckId = saveDeckId,
+                animation = selectedAnimation,
+                theme = selectedTheme,
+                loopAnimation = selectedLoop,
+                pinned = selectedPinned
+            )
+        )
         finishWithoutAnimation()
     }
 
@@ -500,7 +690,7 @@ class LiveWriterActivity : ComponentActivity() {
     }
 
     private fun finishWithoutAnimation() {
-        finish()
+        finishAndRemoveTask()
         disableTransitionAnimation(isOpen = false)
     }
 
@@ -513,6 +703,33 @@ class LiveWriterActivity : ComponentActivity() {
             overridePendingTransition(0, 0)
         }
     }
+
+    private fun createMiniChip(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        gravity = Gravity.CENTER
+        setTextColor(0xFFCBD5E1.toInt())
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        setTypeface(typeface, Typeface.BOLD)
+        setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6))
+        background = miniChipBg(0x22FFFFFF, 0x26FFFFFF)
+        setOnClickListener { onClick() }
+    }
+
+    private fun miniChipBg(fillColor: Int, strokeColor: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpToPxF(999f)
+            setColor(fillColor)
+            setStroke(dpToPx(1), strokeColor)
+        }
+
+    private fun wrapEndMargin(endMargin: Int): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            marginEnd = endMargin
+        }
 
     private fun matchWrapWithBottomMargin(bottomMargin: Int): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(
@@ -532,17 +749,37 @@ class LiveWriterActivity : ComponentActivity() {
         private const val EXTRA_CURRENT_DECK_ID = "extra_current_deck_id"
         private const val EXTRA_CURRENT_DECK_TITLE = "extra_current_deck_title"
         private const val EXTRA_AUTO_PAUSE_WHILE_TYPING = "extra_auto_pause_while_typing"
+        private const val EXTRA_INITIAL_TEXT = "extra_initial_text"
+        private const val EXTRA_INITIAL_ANIMATION = "extra_initial_animation"
+        private const val EXTRA_INITIAL_THEME = "extra_initial_theme"
+        private const val EXTRA_INITIAL_LOOP = "extra_initial_loop"
+        private const val EXTRA_INITIAL_PINNED = "extra_initial_pinned"
 
         fun createIntent(
             context: Context,
             currentDeckId: String? = null,
             currentDeckTitle: String? = null,
-            autoPauseWhileTyping: Boolean = true
+            autoPauseWhileTyping: Boolean = true,
+            initialText: String? = null,
+            initialAnimation: CalloutAnimation? = null,
+            initialTheme: CardTheme? = null,
+            initialLoop: Boolean = false,
+            initialPinned: Boolean = false
         ): Intent = Intent(context, LiveWriterActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_MULTIPLE_TASK or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+            )
             putExtra(EXTRA_CURRENT_DECK_ID, currentDeckId)
             putExtra(EXTRA_CURRENT_DECK_TITLE, currentDeckTitle)
             putExtra(EXTRA_AUTO_PAUSE_WHILE_TYPING, autoPauseWhileTyping)
+            if (initialText != null) putExtra(EXTRA_INITIAL_TEXT, initialText)
+            if (initialAnimation != null) putExtra(EXTRA_INITIAL_ANIMATION, initialAnimation.name)
+            if (initialTheme != null) putExtra(EXTRA_INITIAL_THEME, initialTheme.name)
+            putExtra(EXTRA_INITIAL_LOOP, initialLoop)
+            putExtra(EXTRA_INITIAL_PINNED, initialPinned)
         }
     }
 }

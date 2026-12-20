@@ -30,8 +30,8 @@ import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Gavel
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -218,7 +218,7 @@ fun SmartCastLaunchSplash(
                     modifier = Modifier.size(14.dp)
                 )
                 Text(
-                    text = "v1.1.0",
+                    text = "v1.1.1",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     color = Color.White
@@ -648,7 +648,7 @@ fun ProActivationDialog(
                         )
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.OpenInNew,
+                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )

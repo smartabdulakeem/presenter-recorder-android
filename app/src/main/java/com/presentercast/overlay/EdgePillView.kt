@@ -770,12 +770,12 @@ class EdgePillView @JvmOverloads constructor(
     private fun buildCameraQuickMenu(parent: LinearLayout) {
         addCameraOptionRow(
             parent = parent,
-            title = "Layout",
+            title = "Layout (Split-Screen)",
             options = listOf(
-                CameraLayoutMode.BUBBLE to "Bubble",
-                CameraLayoutMode.HALF_TOP to "Half Top",
-                CameraLayoutMode.HALF_BOTTOM to "Half Bot",
-                CameraLayoutMode.CORNER_LARGE to "1/3 Box"
+                CameraLayoutMode.BUBBLE to "● Bubble",
+                CameraLayoutMode.HALF_TOP to "▀ Top",
+                CameraLayoutMode.HALF_BOTTOM to "▄ Bot",
+                CameraLayoutMode.CORNER_LARGE to "◳ 1/3"
             ),
             store = layoutChips
         ) { onCameraLayoutSelected?.invoke(it) }
@@ -786,10 +786,10 @@ class EdgePillView @JvmOverloads constructor(
             parent = parent,
             title = "Shape",
             options = listOf(
-                CameraShape.CIRCLE to "Circle",
-                CameraShape.BOX to "Box",
-                CameraShape.PORTRAIT_CAPSULE to "Capsule",
-                CameraShape.BORDERLESS_CUTOUT to "Cutout"
+                CameraShape.CIRCLE to "◯ Circle",
+                CameraShape.BOX to "▢ Box",
+                CameraShape.PORTRAIT_CAPSULE to "▯ Tall",
+                CameraShape.BORDERLESS_CUTOUT to "👤 Cut"
             ),
             store = shapeChips
         ) { onCameraShapeSelected?.invoke(it) }
@@ -798,9 +798,9 @@ class EdgePillView @JvmOverloads constructor(
             parent = parent,
             title = "Size",
             options = listOf(
-                CameraSizePreset.SMALL to "Small",
-                CameraSizePreset.MEDIUM to "Medium",
-                CameraSizePreset.LARGE to "Large"
+                CameraSizePreset.SMALL to "S",
+                CameraSizePreset.MEDIUM to "M",
+                CameraSizePreset.LARGE to "L"
             ),
             store = sizeChips
         ) { onCameraSizeSelected?.invoke(it) }
@@ -809,22 +809,22 @@ class EdgePillView @JvmOverloads constructor(
             parent = parent,
             title = "Ring",
             options = listOf(
-                CameraRingStyle.NONE to "None",
-                CameraRingStyle.SOLID to "Solid",
-                CameraRingStyle.GRADIENT_GLOW to "Glow",
-                CameraRingStyle.VOICE_REACTIVE to "Voice"
+                CameraRingStyle.NONE to "⊘ Off",
+                CameraRingStyle.SOLID to "○ Solid",
+                CameraRingStyle.GRADIENT_GLOW to "✦ Glow",
+                CameraRingStyle.VOICE_REACTIVE to "🎙 Voice"
             ),
             store = ringChips
         ) { onCameraRingSelected?.invoke(it) }
 
         addCameraOptionRow(
             parent = parent,
-            title = "BG",
+            title = "Lens / BG (Direct Lens = Coolest)",
             options = listOf(
-                BackgroundMode.ORIGINAL to "Original",
-                BackgroundMode.CUTOUT to "Cutout",
-                BackgroundMode.SOLID_COLOR to "Solid",
-                BackgroundMode.BLUR to "Blur"
+                BackgroundMode.ORIGINAL to "📷 Lens",
+                BackgroundMode.CUTOUT to "✂ Cut",
+                BackgroundMode.SOLID_COLOR to "■ Solid",
+                BackgroundMode.BLUR to "≋ Blur"
             ),
             store = bgChips
         ) { onCameraBackgroundSelected?.invoke(it) }

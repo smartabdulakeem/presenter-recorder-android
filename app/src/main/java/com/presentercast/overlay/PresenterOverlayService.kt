@@ -44,6 +44,7 @@ import com.presentercast.settings.BackgroundMode
 import com.presentercast.settings.CalloutAnimation
 import com.presentercast.settings.CameraLayoutMode
 import com.presentercast.settings.CardPosition
+import com.presentercast.settings.CardTheme
 import com.presentercast.settings.EdgeSide
 import com.presentercast.settings.SettingsRepository
 import com.presentercast.settings.SfxStyle
@@ -115,6 +116,8 @@ class PresenterOverlayService : Service() {
     private var popUpCalloutView: PopUpCalloutView? = null
     private var popUpCalloutParams: WindowManager.LayoutParams? = null
     private var pendingPopRunnable: Runnable? = null
+    private var rememberedCalloutX: Int? = null
+    private var rememberedCalloutY: Int? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -209,13 +212,24 @@ class PresenterOverlayService : Service() {
                 if (text.isNotEmpty()) {
                     val clamped = latestSettings.clamped()
                     val entitlements = ProLicenseManager.resolveEntitlements(clamped)
+                    val requestedAnim = intent.getStringExtra(EXTRA_CALLOUT_ANIMATION)
+                        ?.let { name -> runCatching { CalloutAnimation.valueOf(name) }.getOrNull() }
+                    val requestedTheme = intent.getStringExtra(EXTRA_CALLOUT_THEME)
+                        ?.let { name -> runCatching { CardTheme.valueOf(name) }.getOrNull() }
+                    val requestedLoop = intent.getBooleanExtra(EXTRA_CALLOUT_LOOP, clamped.calloutLoopAnimation)
+                    val requestedPinned = intent.getBooleanExtra(EXTRA_CALLOUT_PINNED, clamped.calloutManualDismiss)
+
                     val effectiveTheme = CalloutTextAnimator.resolveEffectiveTheme(
-                        card = CalloutCard(id = "", text = text, theme = ""),
+                        card = CalloutCard(
+                            id = "",
+                            text = text,
+                            theme = requestedTheme?.toDeckValue().orEmpty()
+                        ),
                         settings = clamped,
                         proUnlocked = entitlements.canUseTajweedGoldTheme
                     )
                     val effectiveAnimation = if (entitlements.canUseAdvancedTextAnimations) {
-                        clamped.defaultCalloutAnimation
+                        requestedAnim ?: clamped.defaultCalloutAnimation
                     } else {
                         CalloutAnimation.POP
                     }
@@ -226,13 +240,16 @@ class PresenterOverlayService : Service() {
                         theme = effectiveTheme.toDeckValue(),
                         holdSeconds = clamped.calloutHoldSeconds,
                         animation = effectiveAnimation.toDeckValue(),
-                        loopAnimation = clamped.calloutLoopAnimation &&
-                            entitlements.canUseAdvancedTextAnimations
+                        loopAnimation = requestedLoop && entitlements.canUseAdvancedTextAnimations
                     )
                     if (saveToDeckId != null) {
                         persistCardToDeck(saveToDeckId, card)
                     }
-                    schedulePopAfterUiResume(card, delayMs = if (wasAutoPausedForWriter) 100L else 0L)
+                    schedulePopAfterUiResume(
+                        card = card,
+                        delayMs = if (wasAutoPausedForWriter) 100L else 0L,
+                        startPinned = requestedPinned
+                    )
                 }
             }
 
@@ -878,7 +895,10 @@ class PresenterOverlayService : Service() {
         }
     }
 
-    private fun launchLiveWriter() {
+    private fun launchLiveWriter(
+        initialCard: CalloutCard? = null,
+        initialPinned: Boolean = false
+    ) {
         val state = sessionCoordinator.state.value
         val activeDeck = latestDecks.firstOrNull { it.deckId == selectedDeckId } ?: latestDecks.firstOrNull()
         // Open Live Writer BEFORE closing Quick Bar / Deck Drawer so auto-pause holds seamlessly.
@@ -890,7 +910,12 @@ class PresenterOverlayService : Service() {
             context = this,
             currentDeckId = activeDeck?.deckId,
             currentDeckTitle = activeDeck?.title,
-            autoPauseWhileTyping = latestSettings.autoPauseWhileTyping
+            autoPauseWhileTyping = latestSettings.autoPauseWhileTyping,
+            initialText = initialCard?.text,
+            initialAnimation = initialCard?.calloutAnimation,
+            initialTheme = initialCard?.cardTheme,
+            initialLoop = initialCard?.loopAnimation ?: false,
+            initialPinned = initialPinned
         )
         runCatching { startActivity(intent) }
     }
@@ -920,15 +945,19 @@ class PresenterOverlayService : Service() {
         }
     }
 
-    private fun schedulePopAfterUiResume(card: CalloutCard, delayMs: Long) {
+    private fun schedulePopAfterUiResume(
+        card: CalloutCard,
+        delayMs: Long,
+        startPinned: Boolean = false
+    ) {
         cancelPendingPop()
         if (delayMs <= 0L) {
-            popCalloutCard(card)
+            popCalloutCard(card, startPinned = startPinned)
         } else {
             val runnable = Runnable {
                 pendingPopRunnable = null
                 if (_isRunning.value) {
-                    popCalloutCard(card)
+                    popCalloutCard(card, startPinned = startPinned)
                 }
             }
             pendingPopRunnable = runnable
@@ -941,7 +970,7 @@ class PresenterOverlayService : Service() {
         pendingPopRunnable = null
     }
 
-    private fun popCalloutCard(card: CalloutCard) {
+    private fun popCalloutCard(card: CalloutCard, startPinned: Boolean = false) {
         val clamped = latestSettings.clamped()
         val entitlements = ProLicenseManager.resolveEntitlements(clamped)
         val effectiveAnimation = CalloutTextAnimator.resolveEffectiveAnimation(
@@ -966,36 +995,30 @@ class PresenterOverlayService : Service() {
         } else {
             clamped.defaultCardPosition
         }
-        val gravity = when (position) {
-            CardPosition.TOP -> Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            CardPosition.CENTER -> Gravity.CENTER
-            CardPosition.BOTTOM -> Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        }
-        val yOffset = when (position) {
-            CardPosition.TOP -> dpToPx(56)
-            CardPosition.CENTER -> 0
-            CardPosition.BOTTOM -> dpToPx(72)
-        }
-        val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        val (screenW, screenH) = resolveScreenSize()
+        val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
-        val flags = if (clamped.calloutManualDismiss) {
-            baseFlags
-        } else {
-            baseFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        }
 
         val existing = popUpCalloutView
         val existingParams = popUpCalloutParams
         if (existing != null && existingParams != null) {
-            existingParams.gravity = gravity
-            existingParams.y = yOffset
             existingParams.flags = flags
             runCatching { windowManager.updateViewLayout(existing, existingParams) }
-            existing.showCard(effectiveCard, clamped, entitlements)
+            existing.showCard(effectiveCard, clamped, entitlements, startPinned = startPinned)
+            raiseEdgePillToTop()
         } else {
             val view = PopUpCalloutView(this).apply {
                 onDismissed = { detachPopUpCalloutImmediate() }
+                onDragBy = { dx, dy -> shiftPopUpCallout(dx, dy) }
+                onEditRequested = { activeCard, wasPinned ->
+                    launchLiveWriter(initialCard = activeCard, initialPinned = wasPinned)
+                }
+            }
+            val defaultY = when (position) {
+                CardPosition.TOP -> dpToPx(64)
+                CardPosition.CENTER -> (screenH * 0.42f).roundToInt()
+                CardPosition.BOTTOM -> (screenH - dpToPx(200)).coerceAtLeast(dpToPx(64))
             }
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -1004,14 +1027,17 @@ class PresenterOverlayService : Service() {
                 flags,
                 PixelFormat.TRANSLUCENT
             ).apply {
-                this.gravity = gravity
-                this.y = yOffset
+                gravity = Gravity.TOP or Gravity.START
+                x = (rememberedCalloutX ?: dpToPx(14)).coerceIn(0, (screenW - dpToPx(220)).coerceAtLeast(0))
+                y = (rememberedCalloutY ?: defaultY).coerceIn(dpToPx(36), (screenH - dpToPx(96)).coerceAtLeast(dpToPx(36)))
             }
             val added = runCatching { windowManager.addView(view, params) }.isSuccess
             if (!added) return
             popUpCalloutView = view
             popUpCalloutParams = params
-            view.showCard(effectiveCard, clamped, entitlements)
+            view.showCard(effectiveCard, clamped, entitlements, startPinned = startPinned)
+            view.post { centerCalloutIfFirstShow(view, params) }
+            raiseEdgePillToTop()
         }
 
         dependencies.audioCaptureCoordinator.triggerSfx(
@@ -1020,6 +1046,31 @@ class PresenterOverlayService : Service() {
             playLocally = true,
             mixIntoRecording = clamped.includeAppSfxInRecording
         )
+    }
+
+    private fun centerCalloutIfFirstShow(view: PopUpCalloutView, params: WindowManager.LayoutParams) {
+        if (rememberedCalloutX != null || popUpCalloutView !== view) return
+        val (screenW, screenH) = resolveScreenSize()
+        val viewW = if (view.width > 0) view.width else dpToPx(260)
+        val viewH = if (view.height > 0) view.height else dpToPx(100)
+        params.x = ((screenW - viewW) / 2).coerceIn(0, (screenW - viewW).coerceAtLeast(0))
+        params.y = params.y.coerceIn(dpToPx(36), (screenH - viewH - dpToPx(28)).coerceAtLeast(dpToPx(36)))
+        runCatching { windowManager.updateViewLayout(view, params) }
+    }
+
+    private fun shiftPopUpCallout(dx: Int, dy: Int) {
+        val view = popUpCalloutView ?: return
+        val params = popUpCalloutParams ?: return
+        val (screenW, screenH) = resolveScreenSize()
+        val viewW = if (view.width > 0) view.width else dpToPx(240)
+        val viewH = if (view.height > 0) view.height else dpToPx(90)
+        val maxX = (screenW - viewW).coerceAtLeast(0)
+        val maxY = (screenH - viewH - dpToPx(12)).coerceAtLeast(dpToPx(24))
+        params.x = (params.x + dx).coerceIn(0, maxX)
+        params.y = (params.y + dy).coerceIn(dpToPx(24), maxY)
+        rememberedCalloutX = params.x
+        rememberedCalloutY = params.y
+        runCatching { windowManager.updateViewLayout(view, params) }
     }
 
     private fun detachPopUpCalloutImmediate() {
@@ -1321,6 +1372,10 @@ class PresenterOverlayService : Service() {
 
         private const val EXTRA_CALLOUT_TEXT = "extra_callout_text"
         private const val EXTRA_SAVE_TO_DECK_ID = "extra_save_to_deck_id"
+        private const val EXTRA_CALLOUT_ANIMATION = "extra_callout_animation"
+        private const val EXTRA_CALLOUT_THEME = "extra_callout_theme"
+        private const val EXTRA_CALLOUT_LOOP = "extra_callout_loop"
+        private const val EXTRA_CALLOUT_PINNED = "extra_callout_pinned"
 
         private const val CHANNEL_OVERLAY = "presentercast_overlay_active"
         private const val NOTIFICATION_ID_OVERLAY = 2000
@@ -1345,12 +1400,23 @@ class PresenterOverlayService : Service() {
                 action = ACTION_STOP
             }
 
-        fun popLiveCalloutIntent(context: Context, text: String, saveToDeckId: String?): Intent =
-            Intent(context, PresenterOverlayService::class.java).apply {
-                action = ACTION_POP_LIVE_CALLOUT
-                putExtra(EXTRA_CALLOUT_TEXT, text)
-                putExtra(EXTRA_SAVE_TO_DECK_ID, saveToDeckId)
-            }
+        fun popLiveCalloutIntent(
+            context: Context,
+            text: String,
+            saveToDeckId: String?,
+            animation: CalloutAnimation? = null,
+            theme: CardTheme? = null,
+            loopAnimation: Boolean = false,
+            pinned: Boolean = false
+        ): Intent = Intent(context, PresenterOverlayService::class.java).apply {
+            action = ACTION_POP_LIVE_CALLOUT
+            putExtra(EXTRA_CALLOUT_TEXT, text)
+            putExtra(EXTRA_SAVE_TO_DECK_ID, saveToDeckId)
+            if (animation != null) putExtra(EXTRA_CALLOUT_ANIMATION, animation.name)
+            if (theme != null) putExtra(EXTRA_CALLOUT_THEME, theme.name)
+            putExtra(EXTRA_CALLOUT_LOOP, loopAnimation)
+            putExtra(EXTRA_CALLOUT_PINNED, pinned)
+        }
 
         fun liveWriterClosedIntent(context: Context): Intent =
             Intent(context, PresenterOverlayService::class.java).apply {

@@ -1,11 +1,11 @@
 package com.presentercast.overlay
 
-import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.text.Spannable
+import android.os.SystemClock
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.TextDirectionHeuristics
@@ -14,16 +14,13 @@ import android.text.style.ForegroundColorSpan
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
-import android.view.animation.AccelerateDecelerateInterpolator
-import android.view.animation.LinearInterpolator
+import android.view.ViewConfiguration
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.graphics.ColorUtils
-import androidx.dynamicanimation.animation.DynamicAnimation
-import androidx.dynamicanimation.animation.SpringAnimation
-import androidx.dynamicanimation.animation.SpringForce
 import com.presentercast.decks.CalloutCard
 import com.presentercast.security.ProEntitlements
 import com.presentercast.security.ProLicenseManager
@@ -33,15 +30,18 @@ import com.presentercast.settings.CardTheme
 import com.presentercast.text.ArabicTypography
 import com.presentercast.text.CalloutTextAnimator
 import com.presentercast.text.ParsedCalloutText
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
- * Small `WRAP_CONTENT` 60fps animated multilingual callout card rendered in Window 3.
+ * Interactive, draggable, 60fps animated multilingual callout card rendered in Window 3.
  *
- * Uses a single native Android [TextView] with `TextDirectionHeuristics.FIRSTSTRONG_LTR`,
- * bundled SIL OFL Arabic/Quranic fonts via [ArabicTypography], and [Spannable] glow/spotlight/
- * word-boundary typewriter spans from [CalloutTextAnimator] so RTL/BiDi scripts and connected
- * Arabic cursive ligatures + tall harakat never clip or break mid-word.
+ * Uses a `SystemClock.uptimeMillis()` frame loop via [postOnAnimation] so ALL 7 animations work
+ * smoothly and reliably even on devices with battery saver / reduced OS animator duration scales.
+ * Includes compact management controls (Drag `⋮⋮`, Replay `↻`, Pin/Stay `📌`, Edit `✎`, Close `✕`).
  */
 class PopUpCalloutView @JvmOverloads constructor(
     context: Context,
@@ -49,50 +49,94 @@ class PopUpCalloutView @JvmOverloads constructor(
 ) : FrameLayout(context, attrs) {
 
     var onDismissed: (() -> Unit)? = null
+    var onDragBy: ((dx: Int, dy: Int) -> Unit)? = null
+    var onEditRequested: ((CalloutCard, Boolean) -> Unit)? = null
+    var onPinChanged: ((Boolean) -> Unit)? = null
 
     private val cardContainer: LinearLayout
     private val headerRow: LinearLayout
+    private val dragHandleView: TextView
     private val badgeView: TextView
-    private val dismissHintView: TextView
+    private val animTagView: TextView
+    private val replayBtn: TextView
+    private val pinBtn: TextView
+    private val editBtn: TextView
+    private val closeBtn: TextView
     private val bodyTextView: TextView
 
-    private var scaleXAnim: SpringAnimation? = null
-    private var scaleYAnim: SpringAnimation? = null
-    private var translationYAnim: SpringAnimation? = null
-    private val runningAnimators = mutableListOf<ValueAnimator>()
-    private val activeFocusSpans = mutableListOf<Any>()
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+
+    private var activeCard: CalloutCard? = null
+    private var activeSettings: AppSettings = AppSettings()
+    private var activeEntitlements: ProEntitlements = ProLicenseManager.resolveEntitlements(AppSettings())
+    private var activeParsed: ParsedCalloutText = CalloutTextAnimator.parseFocusSpans("")
+    private var activeAnimation: CalloutAnimation = CalloutAnimation.POP
+    private var activeTheme: CardTheme = CardTheme.DARK_GLASS
+    private var activeLoop: Boolean = false
+    private var isPinned: Boolean = false
+    private var holdDurationMs: Long = 5_000L
 
     private var dismissPending = false
-    private var manualDismissActive = false
-    private var kineticLoopActive = false
+    private var animRunning = false
+    private var animStartUptimeMs = 0L
+    private var exitAnimating = false
+    private var exitStartUptimeMs = 0L
+    private var lastTypewriterVisibleLen = -1
+    private var lastSpotlightIdx = -2
 
     private val autoDismissRunnable = Runnable {
-        animateOutAndNotify()
+        if (!isPinned) {
+            animateOutAndNotify()
+        }
     }
 
-    private val repeatKineticRunnable = object : Runnable {
+    private val frameTickRunnable = object : Runnable {
         override fun run() {
-            if (!kineticLoopActive || dismissPending) return
-            triggerKineticDropOnce()
-            postDelayed(this, KINETIC_REPEAT_INTERVAL_MS)
+            if (!isAttachedToWindow) {
+                animRunning = false
+                exitAnimating = false
+                return
+            }
+            val nowMs = SystemClock.uptimeMillis()
+            if (exitAnimating) {
+                val t = ((nowMs - exitStartUptimeMs) / EXIT_DURATION_MS.toFloat()).coerceIn(0f, 1f)
+                val eased = 1f - (1f - t) * (1f - t)
+                cardContainer.alpha = 1f - eased
+                val s = 1f - 0.14f * eased
+                cardContainer.scaleX = s
+                cardContainer.scaleY = s
+                if (t >= 1f) {
+                    exitAnimating = false
+                    onDismissed?.invoke()
+                } else {
+                    postOnAnimation(this)
+                }
+                return
+            }
+
+            if (!animRunning || dismissPending) return
+            val elapsedMs = (nowMs - animStartUptimeMs).coerceAtLeast(0L)
+            val keepRunning = renderAnimationFrame(elapsedMs)
+            if (keepRunning && animRunning && !dismissPending) {
+                postOnAnimation(this)
+            } else {
+                animRunning = false
+            }
         }
     }
 
     init {
-        val outerPadH = dpToPx(22)
-        val outerPadTop = dpToPx(26)
-        val outerPadBottom = dpToPx(18)
+        val outerPadH = dpToPx(14)
+        val outerPadTop = dpToPx(18)
+        val outerPadBottom = dpToPx(16)
         setPadding(outerPadH, outerPadTop, outerPadH, outerPadBottom)
         clipToPadding = false
         clipChildren = false
 
         cardContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            val padH = dpToPx(18)
-            val padV = dpToPx(14)
-            setPadding(padH, padV, padH, padV)
-            elevation = dpToPx(10).toFloat()
-            minimumWidth = dpToPx(180)
+            elevation = dpToPx(12).toFloat()
+            minimumWidth = dpToPx(220)
             clipToPadding = false
             clipChildren = false
         }
@@ -100,46 +144,58 @@ class PopUpCalloutView @JvmOverloads constructor(
         headerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
+        }
+
+        dragHandleView = TextView(context).apply {
+            text = "⋮⋮"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(2), dpToPx(2), dpToPx(6), dpToPx(2))
+            contentDescription = "Drag to move callout"
         }
 
         badgeView = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dpToPx(8), dpToPx(3), dpToPx(8), dpToPx(3))
+            setPadding(dpToPx(7), dpToPx(2), dpToPx(7), dpToPx(2))
             textDirection = View.TEXT_DIRECTION_FIRST_STRONG_LTR
             textAlignment = View.TEXT_ALIGNMENT_TEXT_START
             visibility = View.GONE
         }
 
-        dismissHintView = TextView(context).apply {
-            text = "Tap to close"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setPadding(dpToPx(8), 0, 0, 0)
-            visibility = View.GONE
+        animTagView = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dpToPx(6), dpToPx(2), dpToPx(6), dpToPx(2))
         }
 
-        headerRow.addView(
-            badgeView,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        )
-        val spacer = View(context)
-        headerRow.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
-        headerRow.addView(
-            dismissHintView,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        )
+        replayBtn = createControlButton("↻", "Replay animation") {
+            replayAnimation()
+        }
+        pinBtn = createControlButton("📌", "Pin card on screen") {
+            togglePin()
+        }
+        editBtn = createControlButton("✎", "Edit callout text") {
+            val card = activeCard ?: return@createControlButton
+            onEditRequested?.invoke(card, isPinned)
+        }
+        closeBtn = createControlButton("✕", "Dismiss callout") {
+            animateOutAndNotify()
+        }
+
+        headerRow.addView(dragHandleView, wrapParams(endMargin = dpToPx(4)))
+        headerRow.addView(badgeView, wrapParams(endMargin = dpToPx(4)))
+        headerRow.addView(animTagView, wrapParams(endMargin = dpToPx(4)))
+        headerRow.addView(View(context), LinearLayout.LayoutParams(dpToPx(6), 1, 1f))
+        headerRow.addView(replayBtn, wrapParams(endMargin = dpToPx(4)))
+        headerRow.addView(pinBtn, wrapParams(endMargin = dpToPx(4)))
+        headerRow.addView(editBtn, wrapParams(endMargin = dpToPx(4)))
+        headerRow.addView(closeBtn, wrapParams(endMargin = 0))
 
         bodyTextView = TextView(context).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
             typeface = Typeface.DEFAULT_BOLD
-            setLineSpacing(0f, 1.20f)
+            setLineSpacing(0f, 1.24f)
             includeFontPadding = true
             textDirection = View.TEXT_DIRECTION_FIRST_STRONG_LTR
             textAlignment = View.TEXT_ALIGNMENT_TEXT_START
@@ -152,7 +208,7 @@ class PopUpCalloutView @JvmOverloads constructor(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dpToPx(6)
+                bottomMargin = dpToPx(8)
             }
         )
         cardContainer.addView(
@@ -168,22 +224,91 @@ class PopUpCalloutView @JvmOverloads constructor(
             LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
         )
 
-        cardContainer.setOnClickListener {
-            if (manualDismissActive) {
-                animateOutAndNotify()
+        attachCardDragListener()
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachCardDragListener() {
+        var downRawX = 0f
+        var downRawY = 0f
+        var lastRawX = 0f
+        var lastRawY = 0f
+        var dragging = false
+
+        val dragTouchListener = OnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    lastRawX = event.rawX
+                    lastRawY = event.rawY
+                    dragging = false
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val rawX = event.rawX
+                    val rawY = event.rawY
+                    if (!dragging && hypot(rawX - downRawX, rawY - downRawY) >= touchSlop) {
+                        dragging = true
+                        // Hold card while the user is actively dragging it
+                        removeCallbacks(autoDismissRunnable)
+                        lastRawX = rawX
+                        lastRawY = rawY
+                    } else if (dragging) {
+                        val dx = (rawX - lastRawX).roundToInt()
+                        val dy = (rawY - lastRawY).roundToInt()
+                        if (dx != 0 || dy != 0) {
+                            lastRawX += dx
+                            lastRawY += dy
+                            onDragBy?.invoke(dx, dy)
+                        }
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    if (dragging) {
+                        // Give user a fresh hold window after repositioning if unpinned
+                        if (!isPinned && !dismissPending) {
+                            scheduleAutoDismiss(holdDurationMs)
+                        }
+                    } else {
+                        // Tapping the body replays the animation cleanly so users always see motion on demand
+                        replayAnimation()
+                    }
+                    dragging = false
+                    true
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    if (!isPinned && !dismissPending) {
+                        scheduleAutoDismiss(holdDurationMs)
+                    }
+                    dragging = false
+                    true
+                }
+
+                else -> false
             }
         }
+
+        dragHandleView.setOnTouchListener(dragTouchListener)
+        bodyTextView.setOnTouchListener(dragTouchListener)
+        cardContainer.setOnTouchListener(dragTouchListener)
     }
 
     fun showCard(
         card: CalloutCard,
         settings: AppSettings,
-        entitlements: ProEntitlements = ProLicenseManager.resolveEntitlements(settings)
+        entitlements: ProEntitlements = ProLicenseManager.resolveEntitlements(settings),
+        startPinned: Boolean = false
     ) {
         removeCallbacks(autoDismissRunnable)
-        cancelAnimations()
+        stopAnimationLoop()
         resetCardTransform()
         dismissPending = false
+        exitAnimating = false
 
         val clampedSettings = settings.clamped()
         val parsed = CalloutTextAnimator.parseFocusSpans(card.text.trim())
@@ -204,16 +329,27 @@ class PopUpCalloutView @JvmOverloads constructor(
         val effectiveLoop = (card.loopAnimation || clampedSettings.calloutLoopAnimation) &&
             entitlements.canUseAdvancedTextAnimations
 
-        manualDismissActive = clampedSettings.calloutManualDismiss
+        activeCard = card
+        activeSettings = clampedSettings
+        activeEntitlements = entitlements
+        activeParsed = parsed
+        activeAnimation = effectiveAnimation
+        activeTheme = effectiveTheme
+        activeLoop = effectiveLoop
+        isPinned = startPinned || clampedSettings.calloutManualDismiss
 
-        val palette = resolvePalette(effectiveTheme)
-        applyThemePalette(palette)
+        val holdSec = card.clampedHoldSeconds() ?: clampedSettings.calloutHoldSeconds
+        holdDurationMs = (holdSec * 1000f).roundToInt().toLong().coerceIn(2_000L, 60_000L)
+
+        applyThemePalette(resolvePalette(effectiveTheme))
         applyTypographyAndPadding(parsed, displayText, hasArabicOrHarakat, clampedSettings)
 
         bodyTextView.textDirection = View.TEXT_DIRECTION_FIRST_STRONG_LTR
         bodyTextView.textAlignment = View.TEXT_ALIGNMENT_TEXT_START
         bodyTextView.maxWidth = computeMaxCardWidthPx()
-        cardContainer.layoutDirection = if (isRtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+        // Keep header control strip LTR so icons stay predictable while body text handles RTL/BiDi natively
+        headerRow.layoutDirection = View.LAYOUT_DIRECTION_LTR
+        bodyTextView.layoutDirection = if (isRtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
 
         val badgeText = card.badge?.trim().orEmpty()
         if (badgeText.isNotEmpty()) {
@@ -222,33 +358,54 @@ class PopUpCalloutView @JvmOverloads constructor(
         } else {
             badgeView.visibility = View.GONE
         }
+        animTagView.text = effectiveAnimation.badgeLabel()
+        updatePinButtonVisual()
 
-        dismissHintView.visibility = if (manualDismissActive) View.VISIBLE else View.GONE
-        headerRow.visibility = if (badgeView.visibility == View.VISIBLE || manualDismissActive) {
-            View.VISIBLE
+        replayAnimation()
+
+        if (!isPinned) {
+            scheduleAutoDismiss(holdDurationMs)
+        }
+    }
+
+    fun replayAnimation() {
+        if (dismissPending) return
+        stopAnimationLoop()
+        resetCardTransform()
+        lastTypewriterVisibleLen = -1
+        lastSpotlightIdx = -2
+        animStartUptimeMs = SystemClock.uptimeMillis()
+        animRunning = true
+
+        // Render frame 0 immediately so the card is never blank/stale on attach
+        val keepRunning = renderAnimationFrame(0L)
+        if (keepRunning) {
+            postOnAnimation(frameTickRunnable)
         } else {
-            View.GONE
+            animRunning = false
         }
 
-        cardContainer.isClickable = manualDismissActive
-
-        startCalloutAnimation(
-            animation = effectiveAnimation,
-            loopAnimation = effectiveLoop,
-            parsed = parsed,
-            theme = effectiveTheme
-        )
-
-        if (!manualDismissActive) {
-            val holdSec = card.clampedHoldSeconds() ?: clampedSettings.calloutHoldSeconds
-            val holdMs = (holdSec * 1000f).roundToInt().toLong().coerceIn(1_000L, 60_000L)
-            postDelayed(autoDismissRunnable, holdMs)
+        if (!isPinned) {
+            scheduleAutoDismiss(holdDurationMs)
         }
+    }
+
+    fun togglePin() {
+        isPinned = !isPinned
+        updatePinButtonVisual()
+        applyThemePalette(resolvePalette(activeTheme))
+        if (isPinned) {
+            removeCallbacks(autoDismissRunnable)
+        } else {
+            scheduleAutoDismiss(holdDurationMs)
+        }
+        onPinChanged?.invoke(isPinned)
     }
 
     fun dismissImmediate() {
         removeCallbacks(autoDismissRunnable)
-        cancelAnimations()
+        stopAnimationLoop()
+        exitAnimating = false
         dismissPending = false
     }
 
@@ -257,21 +414,262 @@ class PopUpCalloutView @JvmOverloads constructor(
         super.onDetachedFromWindow()
     }
 
+    private fun scheduleAutoDismiss(delayMs: Long) {
+        removeCallbacks(autoDismissRunnable)
+        if (!isPinned && !dismissPending) {
+            postDelayed(autoDismissRunnable, delayMs)
+        }
+    }
+
     private fun animateOutAndNotify() {
         if (dismissPending) return
         dismissPending = true
         removeCallbacks(autoDismissRunnable)
-        cancelAnimations()
+        stopAnimationLoop()
+        exitAnimating = true
+        exitStartUptimeMs = SystemClock.uptimeMillis()
+        postOnAnimation(frameTickRunnable)
+    }
 
-        cardContainer.animate()
-            .alpha(0f)
-            .scaleX(0.9f)
-            .scaleY(0.9f)
-            .setDuration(180L)
-            .withEndAction {
-                onDismissed?.invoke()
+    private fun stopAnimationLoop() {
+        animRunning = false
+        removeCallbacks(frameTickRunnable)
+    }
+
+    private fun renderAnimationFrame(elapsedMs: Long): Boolean {
+        val parsed = activeParsed
+        val displayText = parsed.displayText
+
+        return when (activeAnimation) {
+            CalloutAnimation.POP -> {
+                if (elapsedMs == 0L) {
+                    bodyTextView.text = renderStaticWithFocusHint(parsed, activeTheme)
+                }
+                val dur = 340f
+                val t = (elapsedMs / dur).coerceIn(0f, 1f)
+                val spring = dampedOvershoot(t)
+                cardContainer.alpha = (t / 0.35f).coerceIn(0.18f, 1f)
+                val scale = 0.68f + 0.32f * spring
+                cardContainer.scaleX = scale
+                cardContainer.scaleY = scale
+                cardContainer.translationY = dpToPxF(14f) * (1f - spring)
+                t < 1f
             }
-            .start()
+
+            CalloutAnimation.TYPEWRITER -> {
+                val revealMs = if (parsed.isArabic) {
+                    (parsed.wordRanges.size.coerceAtLeast(1) * 380L).coerceIn(900L, 2_800L)
+                } else {
+                    (displayText.length * 48L).coerceIn(850L, 2_800L)
+                }
+                val holdMs = if (activeLoop) 1_100L else 0L
+                val cycleMs = (revealMs + holdMs).coerceAtLeast(1L)
+
+                val entranceT = (elapsedMs / 240f).coerceIn(0f, 1f)
+                cardContainer.alpha = (entranceT / 0.5f).coerceIn(0.35f, 1f)
+                val scale = 0.90f + 0.10f * dampedOvershoot(entranceT)
+                cardContainer.scaleX = scale
+                cardContainer.scaleY = scale
+                cardContainer.translationY = 0f
+
+                val cycleElapsed = if (activeLoop) elapsedMs % cycleMs else elapsedMs.coerceAtMost(revealMs)
+                val revealProgress = (cycleElapsed.toFloat() / revealMs.toFloat()).coerceIn(0f, 1f)
+                val visibleLen = CalloutTextAnimator.computeTypewriterVisibleLength(parsed, revealProgress)
+
+                if (visibleLen != lastTypewriterVisibleLen) {
+                    lastTypewriterVisibleLen = visibleLen
+                    renderTypewriterFrame(parsed, visibleLen, activeTheme)
+                }
+                activeLoop || elapsedMs < revealMs || entranceT < 1f
+            }
+
+            CalloutAnimation.WORD_SPOTLIGHT -> {
+                val entranceT = (elapsedMs / 240f).coerceIn(0f, 1f)
+                cardContainer.alpha = (entranceT / 0.5f).coerceIn(0.35f, 1f)
+                val scale = 0.88f + 0.12f * dampedOvershoot(entranceT)
+                cardContainer.scaleX = scale
+                cardContainer.scaleY = scale
+                cardContainer.translationY = 0f
+
+                val wordCount = parsed.wordRanges.size
+                if (wordCount == 0) {
+                    bodyTextView.text = displayText
+                    return entranceT < 1f
+                }
+                val stepMs = 460L
+                val totalMs = wordCount * stepMs
+                val wordIdx = CalloutTextAnimator.computeSpotlightWordIndex(
+                    wordCount = wordCount,
+                    elapsedMs = elapsedMs,
+                    stepMs = stepMs,
+                    loop = activeLoop
+                )
+                if (wordIdx != lastSpotlightIdx) {
+                    lastSpotlightIdx = wordIdx
+                    renderSpotlightFrame(parsed, wordIdx)
+                }
+                activeLoop || elapsedMs < totalMs + stepMs || entranceT < 1f
+            }
+
+            CalloutAnimation.PULSE_LOOP -> {
+                if (elapsedMs == 0L) {
+                    bodyTextView.text = renderStaticWithFocusHint(parsed, activeTheme)
+                }
+                val entranceT = (elapsedMs / 220f).coerceIn(0f, 1f)
+                cardContainer.alpha = entranceT.coerceIn(0.4f, 1f)
+                val phase = (elapsedMs % 1_050L) / 1_050f
+                val wave = sin(phase * 2.0 * PI).toFloat()
+                val scale = 1.0f + 0.065f * wave
+                cardContainer.scaleX = scale
+                cardContainer.scaleY = scale
+                cardContainer.translationY = 0f
+                true
+            }
+
+            CalloutAnimation.FLOAT_BOUNCE -> {
+                if (elapsedMs == 0L) {
+                    bodyTextView.text = renderStaticWithFocusHint(parsed, activeTheme)
+                }
+                val entranceT = (elapsedMs / 220f).coerceIn(0f, 1f)
+                cardContainer.alpha = entranceT.coerceIn(0.4f, 1f)
+                cardContainer.scaleX = 0.94f + 0.06f * dampedOvershoot(entranceT)
+                cardContainer.scaleY = 0.94f + 0.06f * dampedOvershoot(entranceT)
+                val phase = (elapsedMs % 1_400L) / 1_400f
+                cardContainer.translationY = sin(phase * 2.0 * PI).toFloat() * dpToPxF(10f)
+                true
+            }
+
+            CalloutAnimation.KINETIC_DROP -> {
+                if (elapsedMs == 0L) {
+                    bodyTextView.text = renderStaticWithFocusHint(parsed, activeTheme)
+                }
+                val dropMs = 520f
+                val cycleMs = 1_850L
+                val cycleElapsed = if (activeLoop) elapsedMs % cycleMs else elapsedMs
+                val t = (cycleElapsed / dropMs).coerceIn(0f, 1f)
+                val eased = dampedOvershoot(t)
+                cardContainer.alpha = (t / 0.25f).coerceIn(0.25f, 1f)
+                cardContainer.translationY = -dpToPxF(34f) * (1f - eased)
+                val sx = 1.18f - 0.18f * eased
+                val sy = 0.90f + 0.10f * eased
+                cardContainer.scaleX = sx
+                cardContainer.scaleY = sy
+                activeLoop || cycleElapsed < dropMs
+            }
+
+            CalloutAnimation.FOCUS_PART -> {
+                val entranceT = (elapsedMs / 240f).coerceIn(0f, 1f)
+                cardContainer.alpha = entranceT.coerceIn(0.35f, 1f)
+                val scale = 0.88f + 0.12f * dampedOvershoot(entranceT)
+                cardContainer.scaleX = scale
+                cardContainer.scaleY = scale
+
+                val periodMs = 1_050L
+                val intensity = CalloutTextAnimator.computeFocusHighlightIntensity(elapsedMs, periodMs)
+                renderFocusPartFrame(parsed, activeTheme, intensity)
+
+                if (displayText.trim().length <= STANDALONE_BOUNCE_MAX_CHARS) {
+                    cardContainer.translationY = -dpToPxF(6f) * intensity
+                } else {
+                    cardContainer.translationY = 0f
+                }
+                true
+            }
+        }
+    }
+
+    private fun renderTypewriterFrame(
+        parsed: ParsedCalloutText,
+        visibleLen: Int,
+        theme: CardTheme
+    ) {
+        val displayText = parsed.displayText
+        if (displayText.isEmpty()) {
+            bodyTextView.text = ""
+            return
+        }
+        if (visibleLen >= displayText.length) {
+            bodyTextView.text = renderStaticWithFocusHint(parsed, theme)
+            return
+        }
+        val focusFg = resolveFocusGoldColor(theme)
+        val spannable = SpannableString(displayText)
+        for (range in parsed.focusRanges) {
+            val start = range.first.coerceAtLeast(0)
+            val end = (range.last + 1).coerceAtMost(visibleLen)
+            if (end > start) {
+                spannable.setSpan(
+                    ForegroundColorSpan(focusFg),
+                    start,
+                    end,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+        }
+        spannable.setSpan(
+            ForegroundColorSpan(Color.TRANSPARENT),
+            visibleLen.coerceAtLeast(0),
+            displayText.length,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        bodyTextView.text = spannable
+        bodyTextView.invalidate()
+    }
+
+    private fun renderSpotlightFrame(
+        parsed: ParsedCalloutText,
+        wordIndex: Int
+    ) {
+        val displayText = parsed.displayText
+        if (wordIndex !in parsed.wordRanges.indices) {
+            bodyTextView.text = displayText
+            return
+        }
+        val range = parsed.wordRanges[wordIndex]
+        val spannable = SpannableString(displayText)
+        spannable.setSpan(
+            BackgroundColorSpan(SPOTLIGHT_PILL_BG),
+            range.first,
+            (range.last + 1).coerceAtMost(displayText.length),
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        spannable.setSpan(
+            ForegroundColorSpan(SPOTLIGHT_PILL_TEXT),
+            range.first,
+            (range.last + 1).coerceAtMost(displayText.length),
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        bodyTextView.text = spannable
+        bodyTextView.invalidate()
+    }
+
+    private fun renderFocusPartFrame(
+        parsed: ParsedCalloutText,
+        theme: CardTheme,
+        intensity: Float
+    ) {
+        val displayText = parsed.displayText
+        if (displayText.isEmpty()) {
+            bodyTextView.text = ""
+            return
+        }
+        val targetRanges = parsed.focusRanges.ifEmpty { listOf(displayText.indices) }
+        val fgColor = ColorUtils.blendARGB(resolveFocusGoldColor(theme), resolveFocusCyanColor(theme), intensity)
+        val tintBase = ColorUtils.blendARGB(resolveFocusGoldTint(theme), resolveFocusCyanTint(theme), intensity)
+        val tintAlpha = (45 + (115 * intensity).roundToInt()).coerceIn(0, 255)
+        val bgColor = ColorUtils.setAlphaComponent(tintBase, tintAlpha)
+
+        val spannable = SpannableString(displayText)
+        for (range in targetRanges) {
+            val start = range.first.coerceIn(0, spannable.length)
+            val end = (range.last + 1).coerceIn(start, spannable.length)
+            if (end > start) {
+                spannable.setSpan(BackgroundColorSpan(bgColor), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                spannable.setSpan(ForegroundColorSpan(fgColor), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+        bodyTextView.text = spannable
+        bodyTextView.invalidate()
     }
 
     private fun applyTypographyAndPadding(
@@ -286,386 +684,86 @@ class PopUpCalloutView @JvmOverloads constructor(
                 style = settings.arabicFontStyle,
                 bold = true
             )
-            bodyTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            bodyTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
         } else {
             bodyTextView.typeface = Typeface.DEFAULT_BOLD
             bodyTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
         }
-
         bodyTextView.setLineSpacing(0f, ArabicTypography.recommendedLineHeightMultiplier(displayText))
-
         if (hasArabicOrHarakat) {
-            cardContainer.setPadding(dpToPx(20), dpToPx(18), dpToPx(20), dpToPx(18))
-            bodyTextView.setPadding(0, dpToPx(6), 0, dpToPx(6))
+            cardContainer.setPadding(dpToPx(16), dpToPx(10), dpToPx(16), dpToPx(16))
+            bodyTextView.setPadding(0, dpToPx(4), 0, dpToPx(4))
         } else {
-            cardContainer.setPadding(dpToPx(18), dpToPx(14), dpToPx(18), dpToPx(14))
+            cardContainer.setPadding(dpToPx(14), dpToPx(9), dpToPx(14), dpToPx(13))
             bodyTextView.setPadding(0, 0, 0, 0)
         }
     }
 
-    private fun startCalloutAnimation(
-        animation: CalloutAnimation,
-        loopAnimation: Boolean,
-        parsed: ParsedCalloutText,
-        theme: CardTheme
-    ) {
-        when (animation) {
-            CalloutAnimation.POP -> {
-                bodyTextView.text = renderStaticWithFocusHint(parsed, theme)
-                startEntrancePop(initialScale = 0.82f, alphaDurationMs = 160L)
-            }
-
-            CalloutAnimation.TYPEWRITER -> {
-                startTypewriterAnimation(parsed, theme, loopAnimation)
-            }
-
-            CalloutAnimation.WORD_SPOTLIGHT -> {
-                startWordSpotlightAnimation(parsed, loopAnimation)
-            }
-
-            CalloutAnimation.PULSE_LOOP -> {
-                bodyTextView.text = renderStaticWithFocusHint(parsed, theme)
-                startPulseLoopAnimation()
-            }
-
-            CalloutAnimation.FLOAT_BOUNCE -> {
-                bodyTextView.text = renderStaticWithFocusHint(parsed, theme)
-                startFloatBounceAnimation()
-            }
-
-            CalloutAnimation.KINETIC_DROP -> {
-                bodyTextView.text = renderStaticWithFocusHint(parsed, theme)
-                startKineticDropAnimation(loopAnimation)
-            }
-
-            CalloutAnimation.FOCUS_PART -> {
-                startFocusPartAnimation(parsed, theme)
+    private fun updatePinButtonVisual() {
+        pinBtn.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpToPxF(999f)
+            setColor(if (isPinned) 0xFF0284C7.toInt() else 0x26FFFFFF)
+            if (isPinned) {
+                setStroke(dpToPx(1), 0xAA38BDF8.toInt())
             }
         }
+        pinBtn.contentDescription = if (isPinned) "Unpin card" else "Pin card on screen"
     }
 
-    private fun startEntrancePop(initialScale: Float, alphaDurationMs: Long) {
-        cardContainer.alpha = 0f
-        cardContainer.scaleX = initialScale
-        cardContainer.scaleY = initialScale
+    private fun createControlButton(symbol: String, desc: String, onClick: () -> Unit): TextView =
+        TextView(context).apply {
+            text = symbol
+            contentDescription = desc
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(typeface, Typeface.BOLD)
+            minimumWidth = dpToPx(26)
+            minimumHeight = dpToPx(24)
+            setPadding(dpToPx(5), dpToPx(2), dpToPx(5), dpToPx(2))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpToPxF(999f)
+                setColor(0x26FFFFFF)
+            }
+            setOnClickListener { onClick() }
+        }
 
-        cardContainer.animate()
-            .alpha(1f)
-            .setDuration(alphaDurationMs)
-            .start()
-
-        scaleXAnim = createSpring(DynamicAnimation.SCALE_X, 1f).apply { start() }
-        scaleYAnim = createSpring(DynamicAnimation.SCALE_Y, 1f).apply { start() }
-    }
-
-    private fun startTypewriterAnimation(
-        parsed: ParsedCalloutText,
-        theme: CardTheme,
-        loopAnimation: Boolean
-    ) {
-        startEntrancePop(initialScale = 0.92f, alphaDurationMs = 120L)
+    private fun renderStaticWithFocusHint(parsed: ParsedCalloutText, theme: CardTheme): CharSequence {
         val displayText = parsed.displayText
-        if (displayText.isEmpty()) {
-            bodyTextView.text = ""
-            return
-        }
-
-        val revealDurationMs = if (parsed.isArabic) {
-            (parsed.wordRanges.size.coerceAtLeast(1) * 360L).coerceIn(850L, 2_600L)
-        } else {
-            (displayText.length * 42L).coerceIn(750L, 2_600L)
-        }
-        val holdPauseMs = if (loopAnimation) 850L else 0L
-        val totalCycleMs = revealDurationMs + holdPauseMs
-        val focusFg = resolveFocusGoldColor(theme)
-
-        var lastVisibleLen = -1
-        fun renderVisible(visibleLen: Int) {
-            if (visibleLen >= displayText.length) {
-                bodyTextView.text = renderStaticWithFocusHint(parsed, theme)
-                return
-            }
-            val spannable = SpannableString(displayText)
-            for (range in parsed.focusRanges) {
-                val start = range.first.coerceAtLeast(0)
-                val end = (range.last + 1).coerceAtMost(visibleLen)
-                if (end > start) {
-                    spannable.setSpan(
-                        ForegroundColorSpan(focusFg),
-                        start,
-                        end,
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
-                }
-            }
-            if (visibleLen < displayText.length) {
-                spannable.setSpan(
-                    ForegroundColorSpan(Color.TRANSPARENT),
-                    visibleLen.coerceAtLeast(0),
-                    displayText.length,
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
-            }
-            bodyTextView.text = spannable
-        }
-
-        val initialVisible = CalloutTextAnimator.computeTypewriterVisibleLength(parsed, 0f)
-        lastVisibleLen = initialVisible
-        renderVisible(initialVisible)
-
-        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = totalCycleMs
-            interpolator = LinearInterpolator()
-            repeatCount = if (loopAnimation) ValueAnimator.INFINITE else 0
-            repeatMode = ValueAnimator.RESTART
-            addUpdateListener { anim ->
-                val cycleFraction = (anim.animatedValue as Float).coerceIn(0f, 1f)
-                val revealProgress =
-                    (cycleFraction * totalCycleMs.toFloat() / revealDurationMs.toFloat()).coerceIn(0f, 1f)
-                val visibleLen = CalloutTextAnimator.computeTypewriterVisibleLength(parsed, revealProgress)
-                if (visibleLen != lastVisibleLen) {
-                    lastVisibleLen = visibleLen
-                    renderVisible(visibleLen)
-                }
-            }
-        }
-        runningAnimators.add(animator)
-        animator.start()
-    }
-
-    private fun startWordSpotlightAnimation(
-        parsed: ParsedCalloutText,
-        loopAnimation: Boolean
-    ) {
-        startEntrancePop(initialScale = 0.88f, alphaDurationMs = 140L)
-        val displayText = parsed.displayText
-        if (parsed.wordRanges.isEmpty()) {
-            bodyTextView.text = displayText
-            return
-        }
-
-        val wordCount = parsed.wordRanges.size
-        val stepMs = 520L
-        val totalCycleMs = (wordCount * stepMs).coerceAtLeast(stepMs)
-
-        var lastIndex = -2
-        fun renderWord(wordIndex: Int) {
-            if (wordIndex !in parsed.wordRanges.indices) {
-                bodyTextView.text = displayText
-                return
-            }
-            val range = parsed.wordRanges[wordIndex]
-            val spannable = SpannableString(displayText)
-            spannable.setSpan(
-                BackgroundColorSpan(SPOTLIGHT_PILL_BG),
-                range.first,
-                (range.last + 1).coerceAtMost(displayText.length),
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-            )
-            spannable.setSpan(
-                ForegroundColorSpan(SPOTLIGHT_PILL_TEXT),
-                range.first,
-                (range.last + 1).coerceAtMost(displayText.length),
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-            )
-            bodyTextView.text = spannable
-        }
-
-        lastIndex = 0
-        renderWord(0)
-
-        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = totalCycleMs
-            interpolator = LinearInterpolator()
-            repeatCount = if (loopAnimation) ValueAnimator.INFINITE else 0
-            repeatMode = ValueAnimator.RESTART
-            addUpdateListener { anim ->
-                val fraction = (anim.animatedValue as Float).coerceIn(0f, 1f)
-                val elapsedMs = (fraction * totalCycleMs.toFloat()).toLong()
-                val wordIndex = CalloutTextAnimator.computeSpotlightWordIndex(
-                    wordCount = wordCount,
-                    elapsedMs = elapsedMs,
-                    stepMs = stepMs,
-                    loop = loopAnimation
-                )
-                if (wordIndex != lastIndex) {
-                    lastIndex = wordIndex
-                    renderWord(wordIndex)
-                }
-            }
-        }
-        runningAnimators.add(animator)
-        animator.start()
-    }
-
-    private fun startPulseLoopAnimation() {
-        cardContainer.alpha = 0f
-        cardContainer.scaleX = 1.0f
-        cardContainer.scaleY = 1.0f
-        cardContainer.animate()
-            .alpha(1f)
-            .setDuration(160L)
-            .start()
-
-        val animator = ValueAnimator.ofFloat(1.0f, 1.055f).apply {
-            duration = 700L
-            interpolator = AccelerateDecelerateInterpolator()
-            repeatMode = ValueAnimator.REVERSE
-            repeatCount = ValueAnimator.INFINITE
-            addUpdateListener { anim ->
-                val scale = anim.animatedValue as Float
-                cardContainer.scaleX = scale
-                cardContainer.scaleY = scale
-            }
-        }
-        runningAnimators.add(animator)
-        animator.start()
-    }
-
-    private fun startFloatBounceAnimation() {
-        startEntrancePop(initialScale = 0.90f, alphaDurationMs = 160L)
-        val amplitudePx = dpToPxF(6f)
-        val animator = ValueAnimator.ofFloat(-amplitudePx, amplitudePx).apply {
-            duration = 1_100L
-            interpolator = AccelerateDecelerateInterpolator()
-            repeatMode = ValueAnimator.REVERSE
-            repeatCount = ValueAnimator.INFINITE
-            addUpdateListener { anim ->
-                cardContainer.translationY = anim.animatedValue as Float
-            }
-        }
-        runningAnimators.add(animator)
-        animator.start()
-    }
-
-    private fun startKineticDropAnimation(loopAnimation: Boolean) {
-        kineticLoopActive = loopAnimation
-        triggerKineticDropOnce()
-        if (loopAnimation) {
-            postDelayed(repeatKineticRunnable, KINETIC_REPEAT_INTERVAL_MS)
-        }
-    }
-
-    private fun triggerKineticDropOnce() {
-        scaleXAnim?.cancel()
-        scaleYAnim?.cancel()
-        translationYAnim?.cancel()
-        cardContainer.animate().setListener(null).cancel()
-
-        cardContainer.alpha = 0f
-        cardContainer.translationY = -dpToPxF(24f)
-        cardContainer.scaleX = 1.12f
-        cardContainer.scaleY = 1.12f
-
-        cardContainer.animate()
-            .alpha(1f)
-            .setDuration(140L)
-            .start()
-
-        translationYAnim = createSpring(DynamicAnimation.TRANSLATION_Y, 0f).apply { start() }
-        scaleXAnim = createSpring(DynamicAnimation.SCALE_X, 1f).apply { start() }
-        scaleYAnim = createSpring(DynamicAnimation.SCALE_Y, 1f).apply { start() }
-    }
-
-    private fun startFocusPartAnimation(
-        parsed: ParsedCalloutText,
-        theme: CardTheme
-    ) {
-        startEntrancePop(initialScale = 0.86f, alphaDurationMs = 160L)
-        val displayText = parsed.displayText
-        if (displayText.isEmpty()) {
-            bodyTextView.text = ""
-            return
-        }
-
-        val targetRanges = parsed.focusRanges.ifEmpty { listOf(displayText.indices) }
-        val shouldBounceCard = displayText.trim().length <= STANDALONE_BOUNCE_MAX_CHARS
-
-        bodyTextView.setText(SpannableString(displayText), TextView.BufferType.SPANNABLE)
-        val spannable = bodyTextView.text as? Spannable ?: return
-
-        val goldFg = resolveFocusGoldColor(theme)
-        val cyanFg = resolveFocusCyanColor(theme)
-        val goldTint = resolveFocusGoldTint(theme)
-        val cyanTint = resolveFocusCyanTint(theme)
-        val bounceAmplitudePx = dpToPxF(4f)
-
-        fun applyFocusFrame(intensity: Float) {
-            activeFocusSpans.forEach { spannable.removeSpan(it) }
-            activeFocusSpans.clear()
-
-            val fgColor = ColorUtils.blendARGB(goldFg, cyanFg, intensity)
-            val tintBase = ColorUtils.blendARGB(goldTint, cyanTint, intensity)
-            val tintAlpha = (26 + (54 * intensity).roundToInt()).coerceIn(0, 255)
-            val bgColor = ColorUtils.setAlphaComponent(tintBase, tintAlpha)
-
-            for (range in targetRanges) {
-                val start = range.first.coerceIn(0, spannable.length)
-                val end = (range.last + 1).coerceIn(start, spannable.length)
-                if (end > start) {
-                    val bgSpan = BackgroundColorSpan(bgColor)
-                    val fgSpan = ForegroundColorSpan(fgColor)
-                    spannable.setSpan(bgSpan, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    spannable.setSpan(fgSpan, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    activeFocusSpans.add(bgSpan)
-                    activeFocusSpans.add(fgSpan)
-                }
-            }
-            bodyTextView.invalidate()
-
-            if (shouldBounceCard) {
-                cardContainer.translationY = -bounceAmplitudePx * intensity
-            }
-        }
-
-        applyFocusFrame(0.35f)
-
-        val periodMs = 1_100L
-        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = periodMs
-            interpolator = LinearInterpolator()
-            repeatCount = ValueAnimator.INFINITE
-            repeatMode = ValueAnimator.RESTART
-            addUpdateListener { anim ->
-                val fraction = (anim.animatedValue as Float).coerceIn(0f, 1f)
-                val elapsedMs = (fraction * periodMs.toFloat()).toLong()
-                val intensity = CalloutTextAnimator.computeFocusHighlightIntensity(elapsedMs, periodMs)
-                applyFocusFrame(intensity)
-            }
-        }
-        runningAnimators.add(animator)
-        animator.start()
-    }
-
-    private fun renderStaticWithFocusHint(
-        parsed: ParsedCalloutText,
-        theme: CardTheme
-    ): CharSequence {
-        val displayText = parsed.displayText
-        if (parsed.focusRanges.isEmpty() || displayText.isEmpty()) {
-            return displayText
-        }
+        if (parsed.focusRanges.isEmpty() || displayText.isEmpty()) return displayText
         val accentFg = resolveFocusGoldColor(theme)
         val spannable = SpannableString(displayText)
         for (range in parsed.focusRanges) {
             val start = range.first.coerceIn(0, displayText.length)
             val end = (range.last + 1).coerceIn(start, displayText.length)
             if (end > start) {
-                spannable.setSpan(
-                    ForegroundColorSpan(accentFg),
-                    start,
-                    end,
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
+                spannable.setSpan(ForegroundColorSpan(accentFg), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
         }
         return spannable
     }
 
+    private fun dampedOvershoot(t: Float): Float {
+        if (t <= 0f) return 0f
+        if (t >= 1f) return 1f
+        // Smooth critically-underdamped spring response peaking ~1.10 before settling at 1.0
+        val decay = kotlin.math.exp(-5.5 * t)
+        return (1.0 - decay * cos(9.5 * t)).toFloat()
+    }
+
+    private fun resetCardTransform() {
+        cardContainer.translationX = 0f
+        cardContainer.translationY = 0f
+        cardContainer.scaleX = 1f
+        cardContainer.scaleY = 1f
+        cardContainer.alpha = 1f
+    }
+
     private fun resolveFocusGoldColor(theme: CardTheme): Int = when (theme) {
         CardTheme.LIGHT_CARD -> 0xFFB45309.toInt()
-        CardTheme.TAJWEED_GOLD -> 0xFFF2C94C.toInt()
-        CardTheme.DARK_GLASS, CardTheme.ACCENT_PILL -> 0xFFF2C94C.toInt()
+        CardTheme.TAJWEED_GOLD, CardTheme.DARK_GLASS, CardTheme.ACCENT_PILL -> 0xFFF2C94C.toInt()
     }
 
     private fun resolveFocusCyanColor(theme: CardTheme): Int = when (theme) {
@@ -683,90 +781,55 @@ class PopUpCalloutView @JvmOverloads constructor(
         CardTheme.TAJWEED_GOLD, CardTheme.DARK_GLASS, CardTheme.ACCENT_PILL -> 0xFF38BDF8.toInt()
     }
 
-    private fun createSpring(property: DynamicAnimation.ViewProperty, finalPosition: Float): SpringAnimation {
-        return SpringAnimation(cardContainer, property, finalPosition).apply {
-            spring = SpringForce(finalPosition).apply {
-                dampingRatio = SpringForce.DAMPING_RATIO_MEDIUM_BOUNCY
-                stiffness = SpringForce.STIFFNESS_MEDIUM
-            }
-        }
-    }
-
-    private fun resetCardTransform() {
-        cardContainer.translationX = 0f
-        cardContainer.translationY = 0f
-        cardContainer.scaleX = 1f
-        cardContainer.scaleY = 1f
-        cardContainer.alpha = 1f
-    }
-
-    private fun cancelAnimations() {
-        kineticLoopActive = false
-        removeCallbacks(repeatKineticRunnable)
-        cardContainer.animate().setListener(null).cancel()
-        scaleXAnim?.cancel()
-        scaleXAnim = null
-        scaleYAnim?.cancel()
-        scaleYAnim = null
-        translationYAnim?.cancel()
-        translationYAnim = null
-        runningAnimators.forEach { animator ->
-            animator.removeAllUpdateListeners()
-            animator.removeAllListeners()
-            animator.cancel()
-        }
-        runningAnimators.clear()
-        activeFocusSpans.clear()
-    }
-
     private fun resolvePalette(theme: CardTheme): ThemePalette = when (theme) {
         CardTheme.DARK_GLASS -> ThemePalette(
-            bgColor = 0xE8111827.toInt(),
-            strokeColor = 0x40FFFFFF,
+            bgColor = 0xEC111827.toInt(),
+            strokeColor = if (isPinned) 0xFF38BDF8.toInt() else 0x44FFFFFF,
             textColor = 0xFFF8FAFC.toInt(),
             badgeBg = 0x3338BDF8,
             badgeText = 0xFFBAE6FD.toInt(),
-            hintColor = 0xFF94A3B8.toInt(),
+            controlIconColor = Color.WHITE,
             cornerDp = 18f
         )
 
         CardTheme.LIGHT_CARD -> ThemePalette(
-            bgColor = 0xF7FFFFFF.toInt(),
-            strokeColor = 0x260F172A,
+            bgColor = 0xF8FFFFFF.toInt(),
+            strokeColor = if (isPinned) 0xFF0284C7.toInt() else 0x330F172A,
             textColor = 0xFF0F172A.toInt(),
             badgeBg = 0x1A2563EB,
             badgeText = 0xFF1D4ED8.toInt(),
-            hintColor = 0xFF64748B.toInt(),
+            controlIconColor = 0xFF0F172A.toInt(),
             cornerDp = 18f
         )
 
         CardTheme.ACCENT_PILL -> ThemePalette(
             bgColor = 0xF22563EB.toInt(),
-            strokeColor = 0x60FFFFFF,
+            strokeColor = if (isPinned) 0xFFFACC15.toInt() else 0x66FFFFFF,
             textColor = Color.WHITE,
             badgeBg = 0x33FFFFFF,
             badgeText = Color.WHITE,
-            hintColor = 0xFFE2E8F0.toInt(),
-            cornerDp = 28f
+            controlIconColor = Color.WHITE,
+            cornerDp = 24f
         )
 
         CardTheme.TAJWEED_GOLD -> ThemePalette(
-            bgColor = 0xF21E160F.toInt(),
-            strokeColor = 0x88F2C94C.toInt(),
+            bgColor = 0xF41E160F.toInt(),
+            strokeColor = if (isPinned) 0xFFFDE047.toInt() else 0x99F2C94C.toInt(),
             textColor = 0xFFF2C94C.toInt(),
             badgeBg = 0x2DF2C94C,
             badgeText = 0xFFF8F4EC.toInt(),
-            hintColor = 0xFFF8F4EC.toInt(),
+            controlIconColor = 0xFFF8F4EC.toInt(),
             cornerDp = 18f
         )
     }
 
     private fun applyThemePalette(palette: ThemePalette) {
+        val strokeW = if (isPinned) dpToPx(2) else dpToPx(1)
         cardContainer.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dpToPxF(palette.cornerDp)
             setColor(palette.bgColor)
-            setStroke(dpToPx(1), palette.strokeColor)
+            setStroke(strokeW, palette.strokeColor)
         }
         badgeView.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
@@ -774,13 +837,40 @@ class PopUpCalloutView @JvmOverloads constructor(
             setColor(palette.badgeBg)
         }
         badgeView.setTextColor(palette.badgeText)
+        animTagView.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpToPxF(999f)
+            setColor(palette.badgeBg)
+        }
+        animTagView.setTextColor(palette.badgeText)
         bodyTextView.setTextColor(palette.textColor)
-        dismissHintView.setTextColor(palette.hintColor)
+        dragHandleView.setTextColor(ColorUtils.setAlphaComponent(palette.controlIconColor, 180))
+        replayBtn.setTextColor(palette.controlIconColor)
+        editBtn.setTextColor(palette.controlIconColor)
+        closeBtn.setTextColor(palette.controlIconColor)
+        val btnBg = ColorUtils.setAlphaComponent(palette.controlIconColor, 34)
+        for (btn in listOf(replayBtn, editBtn, closeBtn)) {
+            btn.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpToPxF(999f)
+                setColor(btnBg)
+            }
+        }
+        pinBtn.setTextColor(if (isPinned) Color.WHITE else palette.controlIconColor)
+        updatePinButtonVisual()
     }
+
+    private fun wrapParams(endMargin: Int): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            marginEnd = endMargin
+        }
 
     private fun computeMaxCardWidthPx(): Int {
         val screenW = resources.displayMetrics.widthPixels.coerceAtLeast(dpToPx(320))
-        return (screenW * 0.84f).roundToInt().coerceAtLeast(dpToPx(220))
+        return (screenW * 0.88f).roundToInt().coerceAtLeast(dpToPx(240))
     }
 
     private fun dpToPx(dp: Int): Int =
@@ -789,20 +879,30 @@ class PopUpCalloutView @JvmOverloads constructor(
     private fun dpToPxF(dp: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, resources.displayMetrics)
 
+    private fun CalloutAnimation.badgeLabel(): String = when (this) {
+        CalloutAnimation.POP -> "POP"
+        CalloutAnimation.TYPEWRITER -> "TYPE"
+        CalloutAnimation.WORD_SPOTLIGHT -> "SPOT"
+        CalloutAnimation.PULSE_LOOP -> "PULSE"
+        CalloutAnimation.FLOAT_BOUNCE -> "FLOAT"
+        CalloutAnimation.KINETIC_DROP -> "DROP"
+        CalloutAnimation.FOCUS_PART -> "FOCUS"
+    }
+
     private data class ThemePalette(
         val bgColor: Int,
         val strokeColor: Int,
         val textColor: Int,
         val badgeBg: Int,
         val badgeText: Int,
-        val hintColor: Int,
+        val controlIconColor: Int,
         val cornerDp: Float
     )
 
     private companion object {
-        private const val SPOTLIGHT_PILL_BG = 0xFFF2C94C.toInt()
-        private const val SPOTLIGHT_PILL_TEXT = 0xFF1E160F.toInt()
-        private const val KINETIC_REPEAT_INTERVAL_MS = 1_850L
-        private const val STANDALONE_BOUNCE_MAX_CHARS = 8
+        const val EXIT_DURATION_MS = 180L
+        const val STANDALONE_BOUNCE_MAX_CHARS = 24
+        val SPOTLIGHT_PILL_BG = 0xFFF2E8D5.toInt()
+        val SPOTLIGHT_PILL_TEXT = 0xFF1E160F.toInt()
     }
 }

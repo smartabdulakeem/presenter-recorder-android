@@ -65,7 +65,7 @@ class ProjectionConsentActivity : ComponentActivity() {
     }
 
     private fun finishWithoutAnimation() {
-        finish()
+        finishAndRemoveTask()
         disableTransitionAnimation(isOpen = false)
     }
 
@@ -84,7 +84,12 @@ class ProjectionConsentActivity : ComponentActivity() {
 
         fun createIntent(context: Context): Intent =
             Intent(context, ProjectionConsentActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_MULTIPLE_TASK or
+                        Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                        Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                )
             }
     }
 }

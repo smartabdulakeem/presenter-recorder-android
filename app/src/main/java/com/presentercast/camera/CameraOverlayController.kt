@@ -23,6 +23,7 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -38,6 +39,7 @@ import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.imagesegmenter.ImageSegmenter
 import com.presentercast.overlay.OverlayWindowBounds
 import com.presentercast.settings.AppSettings
+import com.presentercast.settings.BackgroundMode
 import com.presentercast.settings.CameraLayoutMode
 import com.presentercast.settings.CameraResolution
 import java.nio.ByteOrder
@@ -368,9 +370,12 @@ class CameraOverlayController(
 
     private var lifecycleOwner: ServiceLifecycleOwner? = null
     private var cameraProvider: ProcessCameraProvider? = null
+    private var previewUseCase: Preview? = null
     private var imageAnalysis: ImageAnalysis? = null
     private var boundCamera: Camera? = null
     private var analysisExecutor: ExecutorService? = null
+    @Volatile
+    private var lastAiFrameMs: Long = 0L
 
     private var voiceScope: CoroutineScope? = null
     private var voiceJob: Job? = null
@@ -423,7 +428,10 @@ class CameraOverlayController(
                 applyLayoutForCurrentState()
             }
 
-            val needsRebind = merged.useFrontCamera != previous.useFrontCamera ||
+            val prevWasDirect = previous.backgroundMode == BackgroundMode.ORIGINAL
+            val nextIsDirect = merged.backgroundMode == BackgroundMode.ORIGINAL
+            val needsRebind = prevWasDirect != nextIsDirect ||
+                merged.useFrontCamera != previous.useFrontCamera ||
                 merged.resolution != previous.resolution ||
                 merged.fpsCap != previous.fpsCap
             if (needsRebind) {
@@ -553,7 +561,9 @@ class CameraOverlayController(
             restartVoiceCollector(voiceLevel)
             if (cameraProvider == null) {
                 requestCameraProviderAndBind(gen)
-            } else if (currentState.useFrontCamera != prev.useFrontCamera ||
+            } else if (
+                (currentState.backgroundMode == BackgroundMode.ORIGINAL) != (prev.backgroundMode == BackgroundMode.ORIGINAL) ||
+                currentState.useFrontCamera != prev.useFrontCamera ||
                 currentState.resolution != prev.resolution ||
                 currentState.fpsCap != prev.fpsCap
             ) {
@@ -662,7 +672,12 @@ class CameraOverlayController(
 
         imageAnalysis?.clearAnalyzer()
         imageAnalysis = null
+        previewUseCase?.setSurfaceProvider(null)
+        previewUseCase = null
         boundCamera = null
+        rgbaScratchBuffer = ByteArray(0)
+        rotatedArgbBuffer = IntArray(0)
+        compositedArgbBuffer = IntArray(0)
 
         runCatching { cameraProvider?.unbindAll() }
         cameraProvider = null
@@ -694,7 +709,7 @@ class CameraOverlayController(
         if (expectedGeneration != sessionGeneration.get() || !_isEnabled.value) return
         val provider = cameraProvider ?: return
         val owner = lifecycleOwner ?: return
-        val executor = analysisExecutor ?: return
+        val view = overlayView ?: return
 
         val hasPermission = ContextCompat.checkSelfPermission(
             appContext,
@@ -709,14 +724,78 @@ class CameraOverlayController(
         }
         val selector = resolveAvailableSelector(provider, desiredSelector) ?: return
 
-        val targetSize = when (currentState.resolution) {
-            CameraResolution.P480 -> Size(640, 480)
-            CameraResolution.P720 -> Size(1280, 720)
+        val useDirectLens = currentState.backgroundMode == BackgroundMode.ORIGINAL
+        if (useDirectLens) {
+            // Direct Hardware Camera Lens Path:
+            // Zero ImageAnalysis, zero CPU pixel loops, zero MediaPipe -> phone stays ice-cold.
+            imageAnalysis?.clearAnalyzer()
+            imageAnalysis = null
+            rgbaScratchBuffer = ByteArray(0)
+            rotatedArgbBuffer = IntArray(0)
+            compositedArgbBuffer = IntArray(0)
+            pipeline.release()
+            view.setDirectLensActive(true)
+
+            val previewTargetSize = when (currentState.resolution) {
+                CameraResolution.P480 -> Size(640, 480)
+                CameraResolution.P720 -> Size(1280, 720)
+            }
+            val previewResSelector = ResolutionSelector.Builder()
+                .setResolutionStrategy(
+                    ResolutionStrategy(
+                        previewTargetSize,
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                    )
+                )
+                .build()
+
+            fun buildPreview(applyFpsRange: Boolean): Preview {
+                val previewBuilder = Preview.Builder()
+                    .setResolutionSelector(previewResSelector)
+                if (applyFpsRange) {
+                    val fpsRange = resolveSupportedFpsRange(provider, selector, currentState.fpsCap)
+                    if (fpsRange != null) {
+                        Camera2Interop.Extender(previewBuilder)
+                            .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                    }
+                }
+                return previewBuilder.build().apply {
+                    setSurfaceProvider(view.previewView.surfaceProvider)
+                }
+            }
+
+            val boundPreview = tryBindPreview(provider, owner, selector, buildPreview(applyFpsRange = true))
+                ?: tryBindPreview(provider, owner, selector, buildPreview(applyFpsRange = false))
+
+            if (boundPreview != null) {
+                val (camera, preview) = boundPreview
+                previewUseCase = preview
+                boundCamera = camera
+                applyCameraControls(camera)
+            } else {
+                previewUseCase = null
+                boundCamera = null
+                onCameraError?.invoke("Could not open camera lens — check Camera permission or close other camera apps")
+                disable()
+            }
+            return
         }
+
+        // AI Background Mode Path (lazy-loaded MediaPipe, throttled to ~15fps to minimize heating)
+        val executor = analysisExecutor ?: Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "PresenterCast-CameraAnalysis").apply { isDaemon = true }
+        }.also { analysisExecutor = it }
+
+        previewUseCase?.setSurfaceProvider(null)
+        previewUseCase = null
+        view.setDirectLensActive(false)
+        lastAiFrameMs = 0L
+
+        val aiTargetSize = Size(480, 360)
         val resolutionSelector = ResolutionSelector.Builder()
             .setResolutionStrategy(
                 ResolutionStrategy(
-                    targetSize,
+                    aiTargetSize,
                     ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
                 )
             )
@@ -729,7 +808,7 @@ class CameraOverlayController(
                 .setResolutionSelector(resolutionSelector)
 
             if (applyFpsRange) {
-                val fpsRange = resolveSupportedFpsRange(provider, selector, currentState.fpsCap)
+                val fpsRange = resolveSupportedFpsRange(provider, selector, minOf(currentState.fpsCap, 24))
                 if (fpsRange != null) {
                     Camera2Interop.Extender(analysisBuilder)
                         .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
@@ -755,6 +834,22 @@ class CameraOverlayController(
             boundCamera = null
             onCameraError?.invoke("Could not open camera — check Camera permission or close other camera apps")
             disable()
+        }
+    }
+
+    private fun tryBindPreview(
+        provider: ProcessCameraProvider,
+        owner: LifecycleOwner,
+        selector: CameraSelector,
+        preview: Preview
+    ): Pair<Camera, Preview>? {
+        return try {
+            provider.unbindAll()
+            val camera = provider.bindToLifecycle(owner, selector, preview)
+            camera to preview
+        } catch (t: Throwable) {
+            Log.e(TAG, "CameraX Preview bindToLifecycle failed", t)
+            null
         }
     }
 
@@ -831,6 +926,11 @@ class CameraOverlayController(
     private fun analyzeFrame(imageProxy: ImageProxy, expectedGeneration: Long) {
         try {
             if (expectedGeneration != sessionGeneration.get() || !_isEnabled.value) return
+            val nowMs = SystemClock.uptimeMillis()
+            // Cap AI background segmentation at ~15fps to dramatically reduce CPU/GPU heating
+            if (nowMs - lastAiFrameMs < MIN_AI_FRAME_INTERVAL_MS) return
+            lastAiFrameMs = nowMs
+
             val view = overlayView ?: return
             val plane = imageProxy.planes.firstOrNull() ?: return
             val srcW = imageProxy.width
@@ -1137,5 +1237,6 @@ class CameraOverlayController(
 
     companion object {
         private const val TAG = "PresenterCast-Camera"
+        private const val MIN_AI_FRAME_INTERVAL_MS = 66L // ~15fps thermal cap for AI segmentation
     }
 }

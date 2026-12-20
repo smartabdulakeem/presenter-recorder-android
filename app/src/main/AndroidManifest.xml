@@ -40,14 +40,18 @@
             android:name=".recording.ProjectionConsentActivity"
             android:excludeFromRecents="true"
             android:exported="false"
-            android:launchMode="singleTop"
+            android:finishOnTaskLaunch="true"
+            android:launchMode="standard"
+            android:taskAffinity=""
             android:theme="@style/Theme.PresenterCast.Transparent" />
 
         <activity
             android:name=".overlay.LiveWriterActivity"
             android:excludeFromRecents="true"
             android:exported="false"
-            android:launchMode="singleTop"
+            android:finishOnTaskLaunch="true"
+            android:launchMode="standard"
+            android:taskAffinity=""
             android:theme="@style/Theme.PresenterCast.Transparent"
             android:windowSoftInputMode="stateVisible|adjustResize" />
 
@@ -55,7 +59,9 @@
             android:name=".overlay.CameraPermissionActivity"
             android:excludeFromRecents="true"
             android:exported="false"
-            android:launchMode="singleTop"
+            android:finishOnTaskLaunch="true"
+            android:launchMode="standard"
+            android:taskAffinity=""
             android:theme="@style/Theme.PresenterCast.Transparent" />
 
         <service

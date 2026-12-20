@@ -151,6 +151,10 @@ fun SettingsScreen(
             expanded = expandArrows,
             onToggleExpand = { expandArrows = !expandArrows }
         ) {
+            ArrowsVisualGuideGrid(strokeColorArgb = settings.defaultStrokeColorArgb)
+
+            HorizontalDivider()
+
             SettingSliderRow(
                 label = "Auto-fade hold time",
                 value = settings.fadeHoldSeconds,
@@ -165,6 +169,12 @@ fun SettingsScreen(
                 options = TrailFeel.entries,
                 selected = settings.trailFeel,
                 labelFor = { it.displayLabel() },
+                iconFor = { it.icon() },
+                helperText = when (settings.trailFeel) {
+                    TrailFeel.OFF -> "Lines follow your finger strictly with zero lag"
+                    TrailFeel.SUBTLE -> "Tiny smoothing for cleaner handwriting"
+                    TrailFeel.SILKY -> "Soft trailing ribbon behind your finger while pointing"
+                },
                 onSelect = { feel -> onUpdateSettings { it.copy(trailFeel = feel) } }
             )
 
@@ -294,6 +304,7 @@ fun SettingsScreen(
                 options = CardTheme.entries,
                 selected = effectiveDefaultTheme,
                 labelFor = { it.displayLabel() },
+                iconFor = { it.icon() },
                 isProOption = { it == CardTheme.TAJWEED_GOLD },
                 isProUnlocked = entitlements.canUseTajweedGoldTheme,
                 onProLockedClick = onOpenProActivation,
@@ -305,10 +316,16 @@ fun SettingsScreen(
                 options = CalloutAnimation.entries,
                 selected = effectiveDefaultAnim,
                 labelFor = { it.displayLabel() },
+                iconFor = { it.icon() },
                 isProOption = { it != CalloutAnimation.POP },
                 isProUnlocked = entitlements.canUseAdvancedTextAnimations,
                 onProLockedClick = onOpenProActivation,
                 onSelect = { anim -> onUpdateSettings { it.copy(defaultCalloutAnimation = anim) } }
+            )
+
+            CalloutAnimationLivePreview(
+                animation = effectiveDefaultAnim,
+                theme = effectiveDefaultTheme
             )
 
             Row(
@@ -365,6 +382,8 @@ fun SettingsScreen(
                 options = CardPosition.entries,
                 selected = settings.defaultCardPosition,
                 labelFor = { it.displayLabel() },
+                iconFor = { it.icon() },
+                helperText = "Tip: While recording, drag any pop-up card anywhere on screen & tap 📌 to keep it pinned",
                 onSelect = { pos -> onUpdateSettings { it.copy(defaultCardPosition = pos) } }
             )
 
@@ -427,6 +446,8 @@ fun SettingsScreen(
                 options = CameraLayoutMode.entries,
                 selected = effectiveCameraLayout,
                 labelFor = { it.displayLabel() },
+                iconFor = { it.icon() },
+                helperText = effectiveCameraLayout.explain(),
                 isProOption = { it != CameraLayoutMode.BUBBLE },
                 isProUnlocked = entitlements.canUseReactionCamera,
                 onProLockedClick = onOpenProActivation,
@@ -511,6 +532,7 @@ fun SettingsScreen(
                 options = CameraShape.entries,
                 selected = settings.cameraShape,
                 labelFor = { it.displayLabel() },
+                iconFor = { it.icon() },
                 onSelect = { shape -> onUpdateSettings { it.copy(cameraShape = shape) } }
             )
 
@@ -527,6 +549,7 @@ fun SettingsScreen(
                 options = CameraRingStyle.entries,
                 selected = settings.cameraRingStyle,
                 labelFor = { it.displayLabel() },
+                iconFor = { it.icon() },
                 onSelect = { style -> onUpdateSettings { it.copy(cameraRingStyle = style) } }
             )
 
@@ -566,10 +589,14 @@ fun SettingsScreen(
                 BackgroundMode.ORIGINAL
             }
             ProSettingChoiceGroup(
-                label = "Background mode",
+                label = "Camera Lens / Background mode",
                 options = BackgroundMode.entries,
                 selected = effectiveCameraBg,
-                labelFor = { it.displayLabel() },
+                labelFor = { mode ->
+                    if (mode == BackgroundMode.ORIGINAL) "Direct Lens (Cool)" else mode.displayLabel()
+                },
+                iconFor = { it.icon() },
+                helperText = effectiveCameraBg.explain(),
                 isProOption = { it != BackgroundMode.ORIGINAL },
                 isProUnlocked = entitlements.canUseAiBackgroundRemoval,
                 onProLockedClick = onOpenProActivation,
@@ -621,6 +648,7 @@ fun SettingsScreen(
                 options = VideoResolution.entries,
                 selected = settings.videoResolution,
                 labelFor = { it.displayLabel() },
+                helperText = "Tip: 720p + 30fps keeps your phone noticeably cooler during long tutorials",
                 onSelect = { res -> onUpdateSettings { it.copy(videoResolution = res) } }
             )
 
@@ -645,6 +673,7 @@ fun SettingsScreen(
                 options = AudioMode.entries,
                 selected = settings.audioMode,
                 labelFor = { it.displayLabel() },
+                iconFor = { it.icon() },
                 onSelect = { mode -> onUpdateSettings { it.copy(audioMode = mode) } }
             )
 
@@ -1090,6 +1119,8 @@ private fun <T> ProSettingChoiceGroup(
     options: List<T>,
     selected: T,
     labelFor: (T) -> String,
+    iconFor: ((T) -> ImageVector)? = null,
+    helperText: String? = null,
     isProOption: (T) -> Boolean,
     isProUnlocked: Boolean,
     onProLockedClick: () -> Unit,
@@ -1116,6 +1147,15 @@ private fun <T> ProSettingChoiceGroup(
                             onSelect(option)
                         }
                     },
+                    leadingIcon = iconFor?.let { resolver ->
+                        {
+                            Icon(
+                                imageVector = resolver(option),
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    },
                     label = {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1130,13 +1170,23 @@ private fun <T> ProSettingChoiceGroup(
                 )
             }
         }
+        if (!helperText.isNullOrBlank()) {
+            Text(
+                text = helperText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 
 internal fun resetConfigurableSettings(current: AppSettings): AppSettings =
     AppSettings(
         termsAcceptedVersion = current.termsAcceptedVersion,
-        proLicenseKey = current.proLicenseKey
+        proLicenseKey = current.proLicenseKey,
+        firstLaunchEpochMs = current.firstLaunchEpochMs,
+        cachedCloudLicenseKey = current.cachedCloudLicenseKey,
+        cachedCloudExpiresAtEpochMs = current.cachedCloudExpiresAtEpochMs
     )
 
 @Composable
@@ -1145,6 +1195,8 @@ private fun <T> SettingChoiceGroup(
     options: List<T>,
     selected: T,
     labelFor: (T) -> String,
+    iconFor: ((T) -> ImageVector)? = null,
+    helperText: String? = null,
     onSelect: (T) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1157,8 +1209,16 @@ private fun <T> SettingChoiceGroup(
             options = options,
             selected = selected,
             labelFor = labelFor,
+            iconFor = iconFor,
             onSelect = onSelect
         )
+        if (!helperText.isNullOrBlank()) {
+            Text(
+                text = helperText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 
@@ -1168,6 +1228,7 @@ private fun <T> ChoiceChipWrap(
     options: List<T>,
     selected: T,
     labelFor: (T) -> String,
+    iconFor: ((T) -> ImageVector)? = null,
     onSelect: (T) -> Unit
 ) {
     FlowRow(
@@ -1178,6 +1239,15 @@ private fun <T> ChoiceChipWrap(
             FilterChip(
                 selected = option == selected,
                 onClick = { onSelect(option) },
+                leadingIcon = iconFor?.let { resolver ->
+                    {
+                        Icon(
+                            imageVector = resolver(option),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                },
                 label = { Text(labelFor(option)) }
             )
         }

@@ -34,7 +34,7 @@ class AppSettingsTest {
         // Section 2: Pop-Up Writer & Decks
         assertTrue(s.autoPauseWhileTyping)
         assertTrue(s.autoPauseOnMenu)
-        assertEquals(3.5f, s.calloutHoldSeconds, 0.001f)
+        assertEquals(5.0f, s.calloutHoldSeconds, 0.001f)
         assertFalse(s.calloutManualDismiss)
         assertEquals(CardTheme.DARK_GLASS, s.defaultCardTheme)
         assertEquals(CardPosition.BOTTOM, s.defaultCardPosition)
@@ -150,7 +150,7 @@ class AppSettingsTest {
             cameraSplitFraction = Float.NaN
         ).clamped()
         assertEquals(2.0f, nonFinite.fadeHoldSeconds, 0.001f)
-        assertEquals(3.5f, nonFinite.calloutHoldSeconds, 0.001f)
+        assertEquals(5.0f, nonFinite.calloutHoldSeconds, 0.001f)
         assertEquals(0.65f, nonFinite.edgePillOpacity, 0.001f)
         assertEquals(0.45f, nonFinite.cameraSplitFraction, 0.001f)
     }
