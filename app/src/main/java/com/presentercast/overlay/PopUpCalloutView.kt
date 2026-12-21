@@ -74,6 +74,7 @@ class PopUpCalloutView @JvmOverloads constructor(
     private var activeTheme: CardTheme = CardTheme.DARK_GLASS
     private var activeLoop: Boolean = false
     private var isPinned: Boolean = false
+    private var controlsVisible: Boolean = false
     private var holdDurationMs: Long = 5_000L
 
     private var dismissPending = false
@@ -88,6 +89,10 @@ class PopUpCalloutView @JvmOverloads constructor(
         if (!isPinned) {
             animateOutAndNotify()
         }
+    }
+
+    private val hideControlsRunnable = Runnable {
+        setControlsVisible(false)
     }
 
     private val frameTickRunnable = object : Runnable {
@@ -135,8 +140,8 @@ class PopUpCalloutView @JvmOverloads constructor(
 
         cardContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            elevation = dpToPx(12).toFloat()
-            minimumWidth = dpToPx(220)
+            elevation = dpToPx(10).toFloat()
+            minimumWidth = dpToPx(120)
             clipToPadding = false
             clipChildren = false
         }
@@ -144,6 +149,7 @@ class PopUpCalloutView @JvmOverloads constructor(
         headerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
         }
 
         dragHandleView = TextView(context).apply {
@@ -171,12 +177,15 @@ class PopUpCalloutView @JvmOverloads constructor(
 
         replayBtn = createControlButton("↻", "Replay animation") {
             replayAnimation()
+            scheduleHideControls(AFTER_ACTION_HIDE_MS)
         }
         pinBtn = createControlButton("📌", "Pin card on screen") {
             togglePin()
+            scheduleHideControls(AFTER_ACTION_HIDE_MS)
         }
         editBtn = createControlButton("✎", "Edit callout text") {
             val card = activeCard ?: return@createControlButton
+            setControlsVisible(false)
             onEditRequested?.invoke(card, isPinned)
         }
         closeBtn = createControlButton("✕", "Dismiss callout") {
@@ -274,8 +283,13 @@ class PopUpCalloutView @JvmOverloads constructor(
                             scheduleAutoDismiss(holdDurationMs)
                         }
                     } else {
-                        // Tapping the body replays the animation cleanly so users always see motion on demand
-                        replayAnimation()
+                        // Tap card to toggle clean management bar (auto-hides cleanly after 2.5s)
+                        if (controlsVisible) {
+                            setControlsVisible(false)
+                        } else {
+                            setControlsVisible(true)
+                            scheduleHideControls(TAP_CONTROLS_VISIBLE_MS)
+                        }
                     }
                     dragging = false
                     true
@@ -360,12 +374,37 @@ class PopUpCalloutView @JvmOverloads constructor(
         }
         animTagView.text = effectiveAnimation.badgeLabel()
         updatePinButtonVisual()
+        // Always start in Clean Viewer Mode: ONLY your text is shown (tap card anytime for controls)
+        setControlsVisible(false)
 
         replayAnimation()
 
         if (!isPinned) {
             scheduleAutoDismiss(holdDurationMs)
         }
+    }
+
+    fun hideControlsNow() {
+        setControlsVisible(false)
+    }
+
+    private fun setControlsVisible(visible: Boolean) {
+        removeCallbacks(hideControlsRunnable)
+        controlsVisible = visible
+        val hasBadge = badgeView.visibility == View.VISIBLE
+        headerRow.visibility = if (visible || hasBadge) View.VISIBLE else View.GONE
+        val ctrlVis = if (visible) View.VISIBLE else View.GONE
+        dragHandleView.visibility = ctrlVis
+        animTagView.visibility = ctrlVis
+        replayBtn.visibility = ctrlVis
+        pinBtn.visibility = ctrlVis
+        editBtn.visibility = ctrlVis
+        closeBtn.visibility = ctrlVis
+    }
+
+    private fun scheduleHideControls(delayMs: Long) {
+        removeCallbacks(hideControlsRunnable)
+        postDelayed(hideControlsRunnable, delayMs)
     }
 
     fun replayAnimation() {
@@ -404,6 +443,7 @@ class PopUpCalloutView @JvmOverloads constructor(
 
     fun dismissImmediate() {
         removeCallbacks(autoDismissRunnable)
+        removeCallbacks(hideControlsRunnable)
         stopAnimationLoop()
         exitAnimating = false
         dismissPending = false
@@ -784,7 +824,7 @@ class PopUpCalloutView @JvmOverloads constructor(
     private fun resolvePalette(theme: CardTheme): ThemePalette = when (theme) {
         CardTheme.DARK_GLASS -> ThemePalette(
             bgColor = 0xEC111827.toInt(),
-            strokeColor = if (isPinned) 0xFF38BDF8.toInt() else 0x44FFFFFF,
+            strokeColor = 0x44FFFFFF,
             textColor = 0xFFF8FAFC.toInt(),
             badgeBg = 0x3338BDF8,
             badgeText = 0xFFBAE6FD.toInt(),
@@ -794,7 +834,7 @@ class PopUpCalloutView @JvmOverloads constructor(
 
         CardTheme.LIGHT_CARD -> ThemePalette(
             bgColor = 0xF8FFFFFF.toInt(),
-            strokeColor = if (isPinned) 0xFF0284C7.toInt() else 0x330F172A,
+            strokeColor = 0x330F172A,
             textColor = 0xFF0F172A.toInt(),
             badgeBg = 0x1A2563EB,
             badgeText = 0xFF1D4ED8.toInt(),
@@ -804,7 +844,7 @@ class PopUpCalloutView @JvmOverloads constructor(
 
         CardTheme.ACCENT_PILL -> ThemePalette(
             bgColor = 0xF22563EB.toInt(),
-            strokeColor = if (isPinned) 0xFFFACC15.toInt() else 0x66FFFFFF,
+            strokeColor = 0x66FFFFFF,
             textColor = Color.WHITE,
             badgeBg = 0x33FFFFFF,
             badgeText = Color.WHITE,
@@ -814,7 +854,7 @@ class PopUpCalloutView @JvmOverloads constructor(
 
         CardTheme.TAJWEED_GOLD -> ThemePalette(
             bgColor = 0xF41E160F.toInt(),
-            strokeColor = if (isPinned) 0xFFFDE047.toInt() else 0x99F2C94C.toInt(),
+            strokeColor = 0x88F2C94C.toInt(),
             textColor = 0xFFF2C94C.toInt(),
             badgeBg = 0x2DF2C94C,
             badgeText = 0xFFF8F4EC.toInt(),
@@ -824,7 +864,7 @@ class PopUpCalloutView @JvmOverloads constructor(
     }
 
     private fun applyThemePalette(palette: ThemePalette) {
-        val strokeW = if (isPinned) dpToPx(2) else dpToPx(1)
+        val strokeW = dpToPx(1)
         cardContainer.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dpToPxF(palette.cornerDp)
@@ -901,6 +941,8 @@ class PopUpCalloutView @JvmOverloads constructor(
 
     private companion object {
         const val EXIT_DURATION_MS = 180L
+        const val TAP_CONTROLS_VISIBLE_MS = 2_600L
+        const val AFTER_ACTION_HIDE_MS = 1_500L
         const val STANDALONE_BOUNCE_MAX_CHARS = 24
         val SPOTLIGHT_PILL_BG = 0xFFF2E8D5.toInt()
         val SPOTLIGHT_PILL_TEXT = 0xFF1E160F.toInt()

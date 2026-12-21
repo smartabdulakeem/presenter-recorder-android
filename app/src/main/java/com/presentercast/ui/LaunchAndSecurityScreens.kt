@@ -218,7 +218,7 @@ fun SmartCastLaunchSplash(
                     modifier = Modifier.size(14.dp)
                 )
                 Text(
-                    text = "v1.1.1",
+                    text = "v1.1.2",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     color = Color.White

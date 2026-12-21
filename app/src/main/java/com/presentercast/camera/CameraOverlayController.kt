@@ -487,6 +487,12 @@ class CameraOverlayController(
         }
     }
 
+    fun hideControlsForRecording() {
+        runOnMain {
+            overlayView?.hideControlsNow()
+        }
+    }
+
     fun raiseWindowToTop() {
         runOnMain {
             if (!_isEnabled.value) return@runOnMain
@@ -584,6 +590,9 @@ class CameraOverlayController(
             onDragBy = { dx, dy -> shiftWindowPosition(dx, dy) }
             onScaleChanged = { scale ->
                 currentState = currentState.copy(customScale = scale)
+                layoutParams?.let { params ->
+                    runCatching { windowManager.updateViewLayout(this, params) }
+                }
                 post { clampWindowPositionToScreen() }
             }
             onSplitDragBy = { dyPx -> handleSplitDragBy(dyPx) }

@@ -361,6 +361,10 @@ class PresenterOverlayService : Service() {
             ) { recState, countdown ->
                 recState to countdown
             }.collect { (recState, _) ->
+                if (recState == RecordingState.RECORDING && previousRecordingState != RecordingState.RECORDING) {
+                    cameraOverlayController.hideControlsForRecording()
+                    popUpCalloutView?.hideControlsNow()
+                }
                 if (recState == RecordingState.IDLE && previousRecordingState != RecordingState.IDLE) {
                     sessionCoordinator.onRecordingStopped()
                 } else {
@@ -417,6 +421,19 @@ class PresenterOverlayService : Service() {
 
             onQuickDrawTapped = {
                 toggleAnnotateModeFromOverlay()
+            }
+
+            onQuickWriteTapped = {
+                launchLiveWriter()
+            }
+
+            onQuickCameraTapped = {
+                if (cameraOverlayController.isEnabled.value) {
+                    disableCameraOverlay()
+                } else {
+                    enableCameraOverlay()
+                }
+                pushEdgePillUiState()
             }
 
             onDragDelta = { dx, dy ->

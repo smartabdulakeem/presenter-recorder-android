@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.BlurOn
@@ -45,7 +46,6 @@ import androidx.compose.material.icons.rounded.VerticalAlignBottom
 import androidx.compose.material.icons.rounded.VerticalAlignCenter
 import androidx.compose.material.icons.rounded.VerticalAlignTop
 import androidx.compose.material.icons.rounded.Videocam
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Waves
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
@@ -500,6 +500,6 @@ internal fun AudioMode.icon(): ImageVector = when (this) {
     AudioMode.MIC_INTERNAL_SFX -> Icons.Rounded.Mic
     AudioMode.MIC_SFX -> Icons.Rounded.GraphicEq
     AudioMode.MIC_ONLY -> Icons.Rounded.Mic
-    AudioMode.INTERNAL_ONLY -> Icons.Rounded.VolumeUp
+    AudioMode.INTERNAL_ONLY -> Icons.AutoMirrored.Rounded.VolumeUp
     AudioMode.MUTE -> Icons.Rounded.MicOff
 }

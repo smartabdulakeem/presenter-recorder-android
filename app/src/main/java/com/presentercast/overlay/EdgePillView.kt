@@ -43,6 +43,8 @@ class EdgePillView @JvmOverloads constructor(
     var onPillTapped: (() -> Unit)? = null
     var onPillLongPressed: (() -> Unit)? = null
     var onQuickDrawTapped: (() -> Unit)? = null
+    var onQuickWriteTapped: (() -> Unit)? = null
+    var onQuickCameraTapped: (() -> Unit)? = null
     var onDragDelta: ((dx: Int, dy: Int) -> Unit)? = null
     var onDragFinished: ((rawCenterX: Float) -> Unit)? = null
     var onOutsideTouch: (() -> Unit)? = null
@@ -86,6 +88,8 @@ class EdgePillView @JvmOverloads constructor(
     private val pillStatusDot: View
     private val pillLabelText: TextView
     private val pillDrawBtn: TextView
+    private val pillWriteBtn: TextView
+    private val pillCameraBtn: TextView
 
     // Quick Bar panel views
     private val quickBarContainer: LinearLayout
@@ -124,6 +128,8 @@ class EdgePillView @JvmOverloads constructor(
         pillStatusDot = dotAndLabel.getChildAt(0)
         pillLabelText = dotAndLabel.getChildAt(1) as TextView
         pillDrawBtn = collapsedPillContainer.getChildAt(1) as TextView
+        pillWriteBtn = collapsedPillContainer.getChildAt(2) as TextView
+        pillCameraBtn = collapsedPillContainer.getChildAt(3) as TextView
 
         quickBarContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -446,6 +452,18 @@ class EdgePillView @JvmOverloads constructor(
         }
         pillDrawBtn.setTextColor(Color.WHITE)
 
+        pillWriteBtn.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(0x3338BDF8)
+        }
+        pillWriteBtn.setTextColor(0xFFE0F2FE.toInt())
+
+        pillCameraBtn.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(if (currentCameraEnabled) 0xFF059669.toInt() else 0x26FFFFFF)
+        }
+        pillCameraBtn.setTextColor(Color.WHITE)
+
         val cornerRadii = if (currentSettings.edgePillSide == EdgeSide.RIGHT) {
             floatArrayOf(dpToPxF(16f), dpToPxF(16f), 0f, 0f, 0f, 0f, dpToPxF(16f), dpToPxF(16f))
         } else {
@@ -652,15 +670,41 @@ class EdgePillView @JvmOverloads constructor(
 
         val quickDrawButton = TextView(context).apply {
             text = "✎"
+            contentDescription = "Toggle Draw Mode"
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(dpToPx(28), dpToPx(28)).apply {
-                topMargin = dpToPx(2)
+                topMargin = dpToPx(3)
             }
         }
         container.addView(quickDrawButton)
+
+        val quickWriteButton = TextView(context).apply {
+            text = "T"
+            contentDescription = "Pop Live Text"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(dpToPx(28), dpToPx(28)).apply {
+                topMargin = dpToPx(4)
+            }
+        }
+        container.addView(quickWriteButton)
+
+        val quickCameraButton = TextView(context).apply {
+            text = "📷"
+            contentDescription = "Toggle Camera"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            layoutParams = LinearLayout.LayoutParams(dpToPx(28), dpToPx(28)).apply {
+                topMargin = dpToPx(4)
+            }
+        }
+        container.addView(quickCameraButton)
 
         var downRawX = 0f
         var downRawY = 0f
@@ -736,6 +780,8 @@ class EdgePillView @JvmOverloads constructor(
         attachPillTouch(container) { onPillTapped?.invoke() }
         attachPillTouch(inner) { onPillTapped?.invoke() }
         attachPillTouch(quickDrawButton) { onQuickDrawTapped?.invoke() }
+        attachPillTouch(quickWriteButton) { onQuickWriteTapped?.invoke() }
+        attachPillTouch(quickCameraButton) { onQuickCameraTapped?.invoke() }
 
         return container
     }

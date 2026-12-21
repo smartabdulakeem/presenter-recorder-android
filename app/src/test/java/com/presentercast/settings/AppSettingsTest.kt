@@ -33,7 +33,7 @@ class AppSettingsTest {
 
         // Section 2: Pop-Up Writer & Decks
         assertTrue(s.autoPauseWhileTyping)
-        assertTrue(s.autoPauseOnMenu)
+        assertFalse(s.autoPauseOnMenu)
         assertEquals(5.0f, s.calloutHoldSeconds, 0.001f)
         assertFalse(s.calloutManualDismiss)
         assertEquals(CardTheme.DARK_GLASS, s.defaultCardTheme)

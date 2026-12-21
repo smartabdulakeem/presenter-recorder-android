@@ -54,6 +54,7 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         WINDOW_DRAG,
         SPLIT_HANDLE,
         EXPAND_SHRINK_BUTTON,
+        CORNER_RESIZE,
         PINCH
     }
 
@@ -126,6 +127,16 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
     }
 
     private var directLensActive: Boolean = true
+    private var controlsVisible: Boolean = true
+    private var resizeStartScale: Float = 1f
+    private var resizeStartDistance: Float = 1f
+
+    private val hideControlsRunnable = Runnable {
+        if (controlsVisible) {
+            controlsVisible = false
+            chromeView.invalidate()
+        }
+    }
 
     private var state: CameraBubbleState = CameraBubbleState(
         shape = CameraShape.CIRCLE,
@@ -300,6 +311,24 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         addView(previewView, LayoutParams(1, 1))
         addView(chromeView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         recomputeMetricsAndLayout()
+        showControlsTemporarily(INITIAL_CONTROLS_VISIBLE_MS)
+    }
+
+    fun showControlsTemporarily(durationMs: Long = AUTO_HIDE_CONTROLS_MS) {
+        removeCallbacks(hideControlsRunnable)
+        if (!controlsVisible) {
+            controlsVisible = true
+            chromeView.invalidate()
+        }
+        postDelayed(hideControlsRunnable, durationMs)
+    }
+
+    fun hideControlsNow() {
+        removeCallbacks(hideControlsRunnable)
+        if (controlsVisible) {
+            controlsVisible = false
+            chromeView.invalidate()
+        }
     }
 
     fun setDirectLensActive(active: Boolean) {
@@ -418,6 +447,9 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         val w = resolveSize(desiredWidthPx, widthMeasureSpec)
         val h = resolveSize(desiredHeightPx, heightMeasureSpec)
         setMeasuredDimension(w, h)
+        // Always compute exact frameRect for measured (w, h) BEFORE measuring previewView
+        // so TextureView/PreviewView matches the ring bounds with zero offset.
+        rebuildGeometry(w.toFloat(), h.toFloat())
 
         val pvW = frameRect.width().roundToInt().coerceAtLeast(1)
         val pvH = frameRect.height().roundToInt().coerceAtLeast(1)
@@ -440,6 +472,9 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         val fr = frameRect.right.roundToInt().coerceAtLeast(fl + 1)
         val fb = frameRect.bottom.roundToInt().coerceAtLeast(ft + 1)
         previewView.layout(fl, ft, fr, fb)
+        previewView.pivotX = (fr - fl) * 0.5f
+        previewView.pivotY = (fb - ft) * 0.5f
+        applyPreviewMirrorTransform()
         previewView.invalidateOutline()
         chromeView.layout(0, 0, w, h)
     }
@@ -447,9 +482,11 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         isDisposed = false
+        showControlsTemporarily(INITIAL_CONTROLS_VISIBLE_MS)
     }
 
     override fun onDetachedFromWindow() {
+        removeCallbacks(hideControlsRunnable)
         clearFrame()
         super.onDetachedFromWindow()
     }
@@ -467,6 +504,12 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                removeCallbacks(hideControlsRunnable)
+                val wasControlsVisible = controlsVisible
+                if (!controlsVisible) {
+                    controlsVisible = true
+                    chromeView.invalidate()
+                }
                 activePointerId = event.getPointerId(0)
                 downRawX = event.rawX
                 downRawY = event.rawY
@@ -477,8 +520,11 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
                 val localX = event.x
                 val localY = event.y
                 touchMode = when {
-                    shouldShowExpandShrinkButton() && expandShrinkTouchRect.contains(localX, localY) ->
+                    wasControlsVisible && shouldShowExpandShrinkButton() && expandShrinkTouchRect.contains(localX, localY) -> {
+                        resizeStartScale = state.customScale
+                        resizeStartDistance = dpToPx(144f).coerceAtLeast(1f)
                         TouchMode.EXPAND_SHRINK_BUTTON
+                    }
                     isHalfScreenMode() && splitHandleTouchRect.contains(localX, localY) ->
                         TouchMode.SPLIT_HANDLE
                     state.layoutMode == CameraLayoutMode.BUBBLE ||
@@ -534,7 +580,27 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
 
                         TouchMode.EXPAND_SHRINK_BUTTON -> {
                             if (hypot(rawX - downRawX, rawY - downRawY) >= touchSlop) {
-                                touchMode = TouchMode.NONE
+                                if (state.layoutMode == CameraLayoutMode.BUBBLE) {
+                                    // Dragging the ⤢ arrow resizes the camera bubble smoothly in real time!
+                                    touchMode = TouchMode.CORNER_RESIZE
+                                    isDragging = true
+                                } else {
+                                    touchMode = TouchMode.NONE
+                                }
+                            }
+                        }
+
+                        TouchMode.CORNER_RESIZE -> {
+                            // Top-right corner handle: dragging right (+dx) or up (-dy) enlarges;
+                            // dragging left (-dx) or down (+dy) shrinks smoothly.
+                            val diagDelta = ((rawX - downRawX) - (rawY - downRawY)) * 0.65f
+                            val scaleDelta = diagDelta / resizeStartDistance
+                            val nextScale = (resizeStartScale + scaleDelta)
+                                .coerceIn(CameraBubbleState.MIN_CUSTOM_SCALE, CameraBubbleState.MAX_CUSTOM_SCALE)
+                            if (abs(nextScale - state.customScale) > 0.004f) {
+                                state = state.copy(customScale = nextScale)
+                                recomputeMetricsAndLayout()
+                                onScaleChanged?.invoke(nextScale)
                             }
                         }
 
@@ -564,8 +630,14 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
             MotionEvent.ACTION_UP -> {
                 when (touchMode) {
                     TouchMode.EXPAND_SHRINK_BUTTON -> {
-                        onExpandShrinkTapped?.invoke()
-                        performClick()
+                        if (!isDragging) {
+                            onExpandShrinkTapped?.invoke()
+                            performClick()
+                        }
+                    }
+
+                    TouchMode.CORNER_RESIZE -> {
+                        // Resize already committed smoothly on move
                     }
 
                     TouchMode.SPLIT_HANDLE -> {
@@ -582,9 +654,11 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
                         }
                     }
                 }
+                val hideDelay = if (!isDragging && !isPinching) TAP_CONTROLS_VISIBLE_MS else AUTO_HIDE_CONTROLS_MS
                 activePointerId = MotionEvent.INVALID_POINTER_ID
                 isDragging = false
                 touchMode = TouchMode.NONE
+                showControlsTemporarily(hideDelay)
             }
 
             MotionEvent.ACTION_CANCEL -> {
@@ -595,6 +669,7 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
                 isDragging = false
                 isPinching = false
                 touchMode = TouchMode.NONE
+                showControlsTemporarily(AUTO_HIDE_CONTROLS_MS)
             }
         }
         return true
@@ -881,7 +956,7 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
     }
 
     private fun drawExpandShrinkButtonIfNeeded(canvas: Canvas) {
-        if (!shouldShowExpandShrinkButton()) return
+        if (!controlsVisible || !shouldShowExpandShrinkButton()) return
         if (expandShrinkVisualRect.width() <= 0f || expandShrinkVisualRect.height() <= 0f) return
 
         val cx = expandShrinkVisualRect.centerX()
@@ -1079,8 +1154,7 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
     private fun isHalfScreenMode(): Boolean =
         state.layoutMode == CameraLayoutMode.HALF_TOP || state.layoutMode == CameraLayoutMode.HALF_BOTTOM
 
-    private fun shouldShowExpandShrinkButton(): Boolean =
-        state.reactionLayoutUnlocked || isReactionMode()
+    private fun shouldShowExpandShrinkButton(): Boolean = true
 
     private fun rebuildRingShaderIfNeeded() {
         val cx = frameRect.centerX()
@@ -1176,5 +1250,8 @@ class CameraBubbleOverlayView @JvmOverloads constructor(
         const val BOX_CORNER_RATIO = 0.18f
         const val REACTION_CORNER_DP = 20f
         const val SPLIT_HANDLE_TOUCH_HEIGHT_DP = 30f
+        const val INITIAL_CONTROLS_VISIBLE_MS = 2_400L
+        const val TAP_CONTROLS_VISIBLE_MS = 2_600L
+        const val AUTO_HIDE_CONTROLS_MS = 1_500L
     }
 }

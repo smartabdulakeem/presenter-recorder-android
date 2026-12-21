@@ -250,7 +250,7 @@ fun SettingsScreen(
 
             SettingSwitchRow(
                 title = "Auto-pause on menu / deck drawer",
-                subtitle = "Hide Quick Bar and Saved Notes drawer from the recorded MP4",
+                subtitle = "Off by default so opening the Quick Panel never cuts your recording",
                 checked = settings.autoPauseOnMenu,
                 onCheckedChange = { enabled ->
                     onUpdateSettings { it.copy(autoPauseOnMenu = enabled) }

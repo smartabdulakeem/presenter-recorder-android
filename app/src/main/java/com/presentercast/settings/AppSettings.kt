@@ -80,7 +80,7 @@ data class AppSettings(
 
     // 2. Pop-Up Writer & Decks
     val autoPauseWhileTyping: Boolean = true,
-    val autoPauseOnMenu: Boolean = true,
+    val autoPauseOnMenu: Boolean = false,
     val calloutHoldSeconds: Float = 5.0f,
     val calloutManualDismiss: Boolean = false,
     val defaultCardTheme: CardTheme = CardTheme.DARK_GLASS,
