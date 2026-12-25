@@ -61,6 +61,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.presentercast.PresenterCastApp
 import com.presentercast.R
 import com.presentercast.overlay.PresenterOverlayService
+import com.presentercast.pccam.PcCameraActivity
 import com.presentercast.recording.RecordingService
 import com.presentercast.security.ApkIntegrityChecker
 import com.presentercast.security.CloudLicenseResult
@@ -425,6 +426,9 @@ class MainActivity : FragmentActivity() {
                                         entitlements = entitlements,
                                         integrityStatus = integrityStatus,
                                         onOpenProActivation = { showProDialog = true },
+                                        onOpenPcCamera = {
+                                            startActivity(PcCameraActivity.createIntent(context))
+                                        },
                                         onLaunchOverlay = ::launchOverlayPill,
                                         onStopOverlay = ::stopOverlayPill,
                                         onStopRecording = {

@@ -64,6 +64,13 @@
             android:taskAffinity=""
             android:theme="@style/Theme.PresenterCast.Transparent" />
 
+        <activity
+            android:name=".pccam.PcCameraActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:screenOrientation="portrait"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".overlay.PresenterOverlayService"
             android:exported="false"

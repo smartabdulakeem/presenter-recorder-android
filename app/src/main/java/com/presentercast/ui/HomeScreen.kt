@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
@@ -93,6 +94,7 @@ fun HomeScreen(
     entitlements: ProEntitlements,
     integrityStatus: IntegrityStatus,
     onOpenProActivation: () -> Unit,
+    onOpenPcCamera: () -> Unit,
     onLaunchOverlay: () -> Unit,
     onStopOverlay: () -> Unit,
     onStopRecording: () -> Unit,
@@ -140,6 +142,8 @@ fun HomeScreen(
             onStopOverlay = onStopOverlay,
             onStopRecording = onStopRecording
         )
+
+        PcCameraCompanionCard(onOpenPcCamera = onOpenPcCamera)
 
         SmartCastProStatusCard(
             entitlements = entitlements,
@@ -910,4 +914,66 @@ internal fun CalloutAnimation.displayLabel(): String = when (this) {
     CalloutAnimation.FLOAT_BOUNCE -> "Float Bounce"
     CalloutAnimation.KINETIC_DROP -> "Kinetic Drop"
     CalloutAnimation.FOCUS_PART -> "Focus Part"
+}
+
+@Composable
+private fun PcCameraCompanionCard(onOpenPcCamera: () -> Unit) {
+    OutlinedCard(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+        colors = CardDefaults.outlinedCardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.QrCodeScanner,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Use Phone as PC Camera",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Stream straight to SmartCast Desktop over Hotspot, Wi-Fi, or USB — zero browser popups.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            FilledTonalButton(
+                onClick = onOpenPcCamera,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.QrCodeScanner,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("Scan Desktop QR / Stream to PC", fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
 }
